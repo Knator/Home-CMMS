@@ -9,6 +9,8 @@ from app.extensions import db
 from app.models.asset import Asset
 from app.models.pm import PM
 from app.models.job_plan import JobPlan
+from app.models.reminder import ReminderPlan, chosen_plan_id
+from app.reminders import effective_plan
 from app.models.work_order import WorkOrder, WO_PRIORITIES
 from app.models.attachment import Attachment
 from sqlalchemy import func
@@ -38,6 +40,7 @@ def _form_options(pm=None):
         locations=selectable_locations(include_id=pm.location_id if pm else None),
         job_plans=JobPlan.query.order_by(JobPlan.name).all(),
         priorities=WO_PRIORITIES,
+        reminder_plans=ReminderPlan.ordered(), default_reminder_plan=ReminderPlan.default(),
     )
 
 
@@ -191,6 +194,7 @@ def create():
             generate_lead_days=lead,
             overdue_grace_days=grace,
             wo_priority=priority,
+            reminder_plan_id=chosen_plan_id(request.form.get('reminder_plan_id')),
             is_active=True,
             notes=request.form.get('notes', '').strip() or None,
             created_by=current_user.id,
@@ -227,6 +231,7 @@ def detail(id):
                            previous_pm=previous, next_pm=following,
                            position=position, total=total,
                            stalled_by=blocker,
+                           reminder_plan=effective_plan(pm),
                            attachments=attachments, today=date.today())
 
 
@@ -254,6 +259,8 @@ def edit(id):
         pm.generate_lead_days = lead
         pm.overdue_grace_days = grace
         pm.wo_priority = priority
+        if 'reminder_plan_id' in request.form:
+            pm.reminder_plan_id = chosen_plan_id(request.form.get('reminder_plan_id'))
         pm.is_active = bool(request.form.get('is_active'))
         pm.notes = request.form.get('notes', '').strip() or None
         # Switching to a floating schedule re-anchors straight away, so the

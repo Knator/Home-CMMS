@@ -82,6 +82,13 @@ def run_auto_archive(app):
             return 0
 
 
+def run_reminders(app):
+    """Send the reminders that have come due (app/reminders.py). Returns at
+    once while reminders are off or before the send hour."""
+    from app.reminders import run_reminders as send
+    return send(app)
+
+
 def start_scheduler(app):
     scheduler = BackgroundScheduler(daemon=True)
     scheduler.add_job(
@@ -99,9 +106,17 @@ def start_scheduler(app):
         replace_existing=True,
         coalesce=True, max_instances=1, misfire_grace_time=3600,
     )
+    # Hourly, like the rest: reminders are by the day, sent from the send hour on.
+    # Registered whether or not they are switched on, for the same reason as
+    # auto-archive.
+    scheduler.add_job(
+        run_reminders, 'interval', hours=1, args=[app], id='reminders',
+        replace_existing=True,
+        coalesce=True, max_instances=1, misfire_grace_time=3600,
+    )
     scheduler.start()
     atexit.register(lambda: scheduler.shutdown(wait=False))
     # Kept on the app so the maintenance page can report the next run time.
     app.extensions['pm_scheduler'] = scheduler
-    log.info("Scheduler started (hourly: PM check, auto-archive)")
+    log.info("Scheduler started (hourly: PM check, auto-archive, reminders)")
     return scheduler

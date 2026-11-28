@@ -134,6 +134,31 @@
         <div class="detail-value"><a href="{{ url_for('pms.detail', id=wo.source_pm.id) }}">{{ wo.source_pm.name }}</a></div>
       </div>
       {% endif %}
+      {# What will happen and what has, in one place — so "will anyone be told
+         about this?" never needs a hunt through Preferences. #}
+      <div class="detail-field full reminder-status">
+        <div class="detail-label">Reminders</div>
+        <div class="detail-value">
+          {% if reminders.plan %}{{ reminders.plan.name }}{% else %}None{% endif %}
+          {% if reminders.inherited %}<span class="text-muted">(default)</span>{% endif %}
+          {% if reminders.next %}
+            <div class="field-hint" style="margin-top:4px;">
+              Next: {{ 'overdue reminder' if reminders.next.kind == 'overdue' else 'heads-up' }}
+              {% if reminders.next.on <= today %}today{% else %}on {{ reminders.next.on.strftime('%Y-%m-%d') }}{% endif %},
+              to {% if reminders.recipients %}{{ reminders.recipients | map(attribute='label') | join(', ') }}{% else %}nobody (unassigned work is not sent to anyone){% endif %}.
+            </div>
+          {% elif reminders.note %}
+            <div class="field-hint" style="margin-top:4px;">{{ reminders.note }}</div>
+          {% endif %}
+          {% for d in reminders.history %}
+            <div class="field-hint">
+              {{ format_datetime(d.created_at, '%Y-%m-%d') }}:
+              {{ 'overdue reminder' if d.kind == 'overdue' else 'heads-up' }} to {{ d.user.label if d.user else d.address }}
+              {% if d.status == 'failed' %}<span class="text-danger">failed — {{ d.error }}</span>{% endif %}
+            </div>
+          {% endfor %}
+        </div>
+      </div>
     </div>
     {% if wo.description %}
     <div style="margin-top:14px;">

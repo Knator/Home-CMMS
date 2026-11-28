@@ -92,6 +92,17 @@
         send no email at all.
       </p>
       <div class="form-grid">
+        <div class="form-group full">
+          <label for="instance_url">Address of this instance</label>
+          <input type="url" id="instance_url" name="instance_url" maxlength="255"
+                 placeholder="https://cmms.example.com" spellcheck="false"
+                 value="{{ sent.get('instance_url', settings.instance_url.value) }}">
+          <div class="field-hint">
+            Where links in emails point — the address people type to reach this
+            instance. Reminders are sent in the background, so this is the only
+            way they know it. Leave blank to send emails without links.
+          </div>
+        </div>
         <div class="form-group">
           <label for="smtp_host">SMTP server</label>
           <input type="text" id="smtp_host" name="smtp_host" maxlength="255"

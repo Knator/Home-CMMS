@@ -870,9 +870,12 @@ Maintenance (which is about keeping the instance running — backups, storage, d
 scheduler):
 
 - **Preferences** (`/admin/preferences`, admins) — how work orders and PMs behave: default
-  overdue grace, archived deletion, auto-archiving, PM stalling and cancellation.
+  overdue grace, archived deletion, auto-archiving, PM stalling and cancellation, and
+  reminders (the switch, default plan, send hour, who hears about unassigned work; the plans
+  themselves on `/admin/reminder-plans`).
 - **Settings** (`/admin/settings`, **super admins only**) — server performance and security:
-  the attachment size limit, the update check, and the SMTP server email goes through.
+  the attachment size limit, the update check, the SMTP server email goes through, and the
+  instance address emailed links are built on.
 
 **Where a new option goes:** anything bearing on what the server accepts, what it reaches
 out to, how hard it can be made to work, or who can get in belongs in **Settings**; how the
@@ -927,7 +930,7 @@ one of those would eventually be missed. Migration `84b7eef551cb` backfills it f
 freshly closed and wait the full window.
 
 The hourly job is registered whether or not the feature is on, because the setting can change
-while the app runs and switching it on should not need a restart. `/admin/settings/auto-archive/run`
+while the app runs and switching it on should not need a restart. `/admin/preferences/auto-archive/run`
 applies the rule immediately, so the effect can be seen rather than waited for.
 
 `allow_archived_deletion` (default on) gates both the Delete button and the route, since a
@@ -1003,6 +1006,53 @@ of error messages.
 byte, with AUTH — so the handshake failures are tested against a real conversation rather
 than a mock that agrees with the code. TLS tests make a self-signed certificate with the
 `openssl` CLI and skip without it.
+
+### Reminders (`app/reminders.py`, `app/models/reminder.py`, `app/channels.py`)
+Two questions answered in two places. **When** a work order reminds is its **reminder plan**;
+**who** is told is the assignee, or for unassigned work whoever Preferences names
+(`reminder_unassigned`: nobody / admins / everyone). A deactivated assignee counts as
+unassigned rather than reminding nobody.
+
+**Plans are presets**, not fields on every record: a heads-up N days before (`before_days`,
+0 = on the day, NULL = none) and an overdue rule (`never` / `once` / `repeat` every
+`repeat_days`, `max_overdue` in all, NULL = until closed). Admins keep a handful under
+Preferences; each form gets one dropdown and `ReminderPlan.summary`, a sentence saying what
+the chosen plan does, kept current by `initDescribedSelects()`. Inheritance follows the grace
+and priority pattern: a PM's `reminder_plan_id` is **copied** onto each work order it generates;
+NULL means "use the default", resolved at send time, so changing the default reaches everything
+that never chose. Deleting a plan sets its records back to NULL (`ON DELETE SET NULL`).
+**Off is a fixed built-in** (`is_off`): it cannot be edited (or it could gain reminders) or
+deleted (or everything set to Off would fall back to the default and start reminding). The
+default cannot be deleted either; exactly one plan is default (`_make_default()`).
+
+The rules `send_due_reminders()` keeps, all pinned in `test_reminders.py`:
+- Only **open and in-progress** work with a due date reminds. **On hold pauses** — the natural
+  snooze — and closed or archived work stops.
+- Overdue is `overdue_from` (grace included), so the email agrees with the red row.
+- **One reminder per job per run, the latest due** (`current_slot()`): a week offline yields
+  one reminder, not seven, and a heads-up that has given way to overdue is never sent late.
+- **Switching on counts everything earlier as notified**: the Preferences handler stamps
+  `reminders_enabled_on` on the off→on transition only, and nothing dated before it is sent.
+  Repeats that fall after it still come.
+- **Sent once**: every reminder to each person over each channel is a `ReminderDelivery`,
+  identified by (work order, kind, **due date**, sequence). Keying on the due date gives a
+  rescheduled job a fresh heads-up; keying per person gives a new assignee the current one.
+  A failure is recorded and retried on later runs, at most `MAX_ATTEMPTS`.
+- **One message per person per run**, listing all their reminders — nine overdue jobs make one
+  email. Sent from the scheduler from `reminder_send_hour` (local) on, never inside a request.
+- Emailed links need `instance_url` (Settings): the scheduler has no request to learn the
+  address from. Without it emails carry no links rather than wrong ones.
+- **"Send due reminders now"** (Preferences, `send_reminders_now`) passes `any_hour=True`:
+  it skips the send hour and nothing else, so a plan can be tried rather than waited for.
+  Its test pins the clock — run after the send hour, an unpinned one proves nothing.
+
+**Channels** (`app/channels.py`) are how a message reaches a person: `is_configured()`,
+`address_for(user)`, `send()`. Email is the only one; ntfy, Pushover, Discord or a Home
+Assistant webhook would be another class there, Uptime Kuma style, with no change to the code
+that decides what is due. Deliveries record their channel, so "once" holds per channel.
+
+Not built yet, deliberately: daily/weekly summaries, a per-person Notifications page (opting
+out, choosing a channel), assignment emails, and a delivery log page.
 
 ### Maintenance (`app/maintenance.py`, `/admin/maintenance`)
 **Super-admin-only** housekeeping, modelled on what self-hosted apps generally need (Home Assistant's

@@ -1,5 +1,6 @@
 import os
 import tempfile
+from urllib.parse import urlsplit
 
 from flask import (
     render_template, redirect, url_for, flash, request, send_file, abort, current_app,
@@ -12,7 +13,13 @@ from app.admin import bp
 from app.extensions import db
 from app.models.user import ADMIN_ROLES, ROLE_SUPER_ADMIN, ROLES, ROLE_USER, User
 from app.models.api_token import ApiToken
-from datetime import timedelta
+from app.models.pm import PM
+from app.models.reminder import (
+    MAX_BEFORE_DAYS, MAX_OVERDUE_REMINDERS, MAX_REPEAT_DAYS, OVERDUE_MODES, OVERDUE_NEVER,
+    OVERDUE_REPEAT, ReminderPlan,
+)
+from app.models.work_order import WorkOrder
+from datetime import date, timedelta
 
 from app.utils import (
     validate_csrf, admin_required, super_admin_required, parse_date, parse_int, utcnow,
@@ -23,6 +30,7 @@ from app.search import (SearchTooSlow, compile_pattern, like_clause, regex_filte
                         too_slow_message)
 from app.sorting import SortKey, apply_sort, chosen_sort, rank
 from app import mail
+from app import reminders
 from app import maintenance
 from app import security
 from app import settings as app_settings
@@ -444,6 +452,13 @@ def preferences_page():
         # unrelated preference down with one field.
         raw_grace = request.form.get('default_grace_days')
         grace = parse_int(raw_grace, minimum=0)
+        reminders_on = bool(request.form.get('reminders_enabled'))
+        raw_hour = request.form.get('reminder_send_hour')
+        send_hour = parse_int(raw_hour, minimum=0)
+        unassigned = request.form.get('reminder_unassigned')
+        raw_default = request.form.get('reminder_default_plan')
+        default_plan = (db.session.get(ReminderPlan, parse_int(raw_default) or 0)
+                        if raw_default is not None else None)
 
         # Everything is checked before anything is written. Staging a value and
         # then bailing out leaves it pending in the session, where it reads back
@@ -455,11 +470,16 @@ def preferences_page():
                           'before archiving, or switch auto-archiving off.')
         if raw_grace is not None and grace is None:
             errors.append('Enter a default overdue grace of 0 days or more.')
+        if raw_hour is not None and (send_hour is None or send_hour > 23):
+            errors.append('Choose the hour reminders are sent.')
+        if unassigned is not None and unassigned not in reminders.UNASSIGNED_RULES:
+            errors.append('Choose who hears about unassigned work.')
+        if raw_default is not None and default_plan is None:
+            errors.append('That reminder plan no longer exists; choose another default.')
         if errors:
             for message in errors:
                 flash(message, 'error')
-            return render_template('admin/preferences.html',
-                                   settings=app_settings.all_settings())
+            return _render_preferences()
 
         for key in ('allow_archived_deletion', 'pm_stall_on_open',
                     'pm_cancel_restarts_clock'):
@@ -470,12 +490,64 @@ def preferences_page():
         if grace is not None:
             app_settings.set_value('default_grace_days', grace, current_user.id)
 
+        # Switching reminders on stamps today: everything that fell due before
+        # it counts as already notified, so turning them on for an instance
+        # with forty overdue jobs does not send forty reminders. Only on the
+        # transition — re-saving with them on must not move the date.
+        if reminders_on and not app_settings.get('reminders_enabled'):
+            app_settings.set_value('reminders_enabled_on', date.today().isoformat(),
+                                   current_user.id)
+        app_settings.set_value('reminders_enabled', reminders_on, current_user.id)
+        if send_hour is not None:
+            app_settings.set_value('reminder_send_hour', send_hour, current_user.id)
+        if unassigned is not None:
+            app_settings.set_value('reminder_unassigned', unassigned, current_user.id)
+        if default_plan is not None:
+            _make_default(default_plan)
+
         db.session.commit()
         flash('Preferences saved.', 'success')
         return redirect(url_for('admin.preferences_page'))
 
-    return render_template('admin/preferences.html',
-                           settings=app_settings.all_settings())
+    return _render_preferences()
+
+
+def _render_preferences():
+    return render_template(
+        'admin/preferences.html', settings=app_settings.all_settings(),
+        reminder_plans=ReminderPlan.ordered(), default_plan=ReminderPlan.default(),
+        unassigned_rules=reminders.UNASSIGNED_RULES,
+        email_ready=mail.MailConfig.from_settings().is_configured,
+    )
+
+
+def _make_default(plan):
+    """Exactly one default: setting it here unsets it everywhere else."""
+    for other in ReminderPlan.query.filter(ReminderPlan.is_default.is_(True),
+                                           ReminderPlan.id != plan.id):
+        other.is_default = False
+    plan.is_default = True
+
+
+@bp.route('/preferences/reminders/run', methods=['POST'])
+@login_required
+@admin_required
+def send_reminders_now():
+    """Send whatever is due now rather than waiting for the hourly check —
+    so a plan can be tried and seen to work. Ignores the send hour, nothing else."""
+    validate_csrf()
+    if not app_settings.get('reminders_enabled'):
+        flash('Reminders are switched off.', 'error')
+    elif not mail.MailConfig.from_settings().is_configured:
+        flash('Email is not set up, so no reminders can be sent.', 'error')
+    else:
+        sent = reminders.send_due_reminders(any_hour=True)
+        if sent:
+            flash(f"Sent {sent} reminder{'' if sent == 1 else 's'}.", 'success')
+        else:
+            flash('Nothing was due. Each reminder is sent once, and anything due '
+                  'before reminders were switched on counts as already sent.', 'info')
+    return redirect(url_for('admin.preferences_page') + '#reminders')
 
 
 @bp.route('/preferences/auto-archive/run', methods=['POST'])
@@ -500,6 +572,151 @@ def run_auto_archive_now():
     return redirect(url_for('admin.preferences_page'))
 
 
+# ── Reminder plans ────────────────────────────────────────────────────────
+#
+# Admins, like the rest of Preferences: when work reminds is how the application
+# behaves, not what the server reaches out to. Off is fixed and the default
+# cannot be deleted; see models/reminder.py.
+
+def _plan_usage(plan):
+    """How many records name this plan, for the list and the delete warning."""
+    return (WorkOrder.query.filter_by(reminder_plan_id=plan.id).count(),
+            PM.query.filter_by(reminder_plan_id=plan.id).count())
+
+
+def _read_plan_form(plan=None):
+    """The plan form's fields, validated. Returns (values, errors)."""
+    form = request.form
+    name = form.get('name', '').strip()
+    raw_before = form.get('before_days', '').strip()
+    overdue = form.get('overdue', OVERDUE_NEVER)
+    raw_every = form.get('repeat_days', '').strip()
+    raw_most = form.get('max_overdue', '').strip()
+
+    errors = []
+    if not name:
+        errors.append('Give the plan a name.')
+    elif len(name) > 60:
+        errors.append('Keep the name to 60 characters.')
+    else:
+        clash = ReminderPlan.query.filter(func.lower(ReminderPlan.name) == name.lower())
+        if plan is not None:
+            clash = clash.filter(ReminderPlan.id != plan.id)
+        if clash.first():
+            errors.append(f"There is already a plan called '{name}'.")
+
+    before = None
+    if raw_before:
+        before = parse_int(raw_before, minimum=0)
+        if before is None or before > MAX_BEFORE_DAYS:
+            errors.append(f'Days before must be between 0 and {MAX_BEFORE_DAYS}, '
+                          'or blank for no heads-up.')
+    if overdue not in OVERDUE_MODES:
+        errors.append('Choose what happens when the work is overdue.')
+
+    every = most = None
+    if overdue == OVERDUE_REPEAT:
+        every = parse_int(raw_every, minimum=1)
+        if every is None or every > MAX_REPEAT_DAYS:
+            errors.append(f'Repeat every 1 to {MAX_REPEAT_DAYS} days.')
+        if raw_most:
+            most = parse_int(raw_most, minimum=1)
+            if most is None or most > MAX_OVERDUE_REMINDERS:
+                errors.append(f'Stop after 1 to {MAX_OVERDUE_REMINDERS} reminders, '
+                              'or leave it blank to keep going until the work is closed.')
+
+    if not errors and raw_before == '' and overdue == OVERDUE_NEVER:
+        errors.append('That plan would never send anything. Use Off for that.')
+
+    return dict(name=name, before_days=before, overdue=overdue,
+                repeat_days=every, max_overdue=most), errors
+
+
+@bp.route('/reminder-plans')
+@login_required
+@admin_required
+def reminder_plans():
+    plans = ReminderPlan.ordered()
+    return render_template('admin/reminder_plans.html', plans=plans,
+                           usage={plan.id: _plan_usage(plan) for plan in plans})
+
+
+@bp.route('/reminder-plans/new', methods=['GET', 'POST'])
+@login_required
+@admin_required
+def create_reminder_plan():
+    if request.method == 'POST':
+        validate_csrf()
+        values, errors = _read_plan_form()
+        if errors:
+            for message in errors:
+                flash(message, 'error')
+            return render_template('admin/reminder_plan_form.html', plan=None,
+                                   overdue_modes=OVERDUE_MODES)
+        last = db.session.query(func.max(ReminderPlan.position)).scalar() or 0
+        db.session.add(ReminderPlan(position=last + 1, **values))
+        db.session.commit()
+        flash(f"Reminder plan '{values['name']}' created.", 'success')
+        return redirect(url_for('admin.reminder_plans'))
+    return render_template('admin/reminder_plan_form.html', plan=None,
+                           overdue_modes=OVERDUE_MODES)
+
+
+def _refuse_if_off(plan):
+    if not plan.is_off:
+        return None
+    flash('Off is built in and always sends nothing, so it cannot be changed or deleted.',
+          'error')
+    return redirect(url_for('admin.reminder_plans'))
+
+
+@bp.route('/reminder-plans/<int:id>/edit', methods=['GET', 'POST'])
+@login_required
+@admin_required
+def edit_reminder_plan(id):
+    plan = db.get_or_404(ReminderPlan, id)
+    refused = _refuse_if_off(plan)
+    if refused:
+        return refused
+    if request.method == 'POST':
+        validate_csrf()
+        values, errors = _read_plan_form(plan)
+        if errors:
+            for message in errors:
+                flash(message, 'error')
+            return render_template('admin/reminder_plan_form.html', plan=plan,
+                                   overdue_modes=OVERDUE_MODES, usage=_plan_usage(plan))
+        for key, value in values.items():
+            setattr(plan, key, value)
+        db.session.commit()
+        flash(f"Reminder plan '{plan.name}' saved.", 'success')
+        return redirect(url_for('admin.reminder_plans'))
+    return render_template('admin/reminder_plan_form.html', plan=plan,
+                           overdue_modes=OVERDUE_MODES, usage=_plan_usage(plan))
+
+
+@bp.route('/reminder-plans/<int:id>/delete', methods=['POST'])
+@login_required
+@admin_required
+def delete_reminder_plan(id):
+    """Records that named the plan go back to the default (ON DELETE SET NULL)."""
+    validate_csrf()
+    plan = db.get_or_404(ReminderPlan, id)
+    refused = _refuse_if_off(plan)
+    if refused:
+        return refused
+    if plan.is_default:
+        flash(f"'{plan.name}' is the default. Make another plan the default in "
+              'Preferences first.', 'error')
+        return redirect(url_for('admin.edit_reminder_plan', id=id))
+    name = plan.name
+    db.session.delete(plan)
+    db.session.commit()
+    flash(f"Reminder plan '{name}' deleted. Anything that used it now follows the default.",
+          'success')
+    return redirect(url_for('admin.reminder_plans'))
+
+
 def _read_smtp_form(errors):
     """The SMTP card's fields, validated. Appends to `errors`; returns the
     values to store, or None for the password when it should be left alone."""
@@ -510,7 +727,10 @@ def _read_smtp_form(errors):
     username = form.get('smtp_username', '').strip()
     from_address = form.get('smtp_from_address', '').strip()
     from_name = form.get('smtp_from_name', '').strip()
+    instance_url = form.get('instance_url', '').strip().rstrip('/')
 
+    if instance_url and not _looks_like_site(instance_url):
+        errors.append('The instance address should look like https://cmms.example.com.')
     if host and (any(c.isspace() for c in host) or len(host) > 255):
         errors.append('The SMTP server should be a name like smtp.example.com, with no spaces.')
     if security not in mail.SECURITY_MODES:
@@ -545,7 +765,16 @@ def _read_smtp_form(errors):
         'smtp_from_address': from_address,
         'smtp_from_name': from_name,
         'smtp_verify_tls': bool(form.get('smtp_verify_tls')),
+        # Not posted by a form that does not carry it, so None leaves it alone.
+        'instance_url': instance_url if 'instance_url' in form else None,
     }
+
+
+def _looks_like_site(value):
+    """An http(s) address with a host — what every emailed link is built on."""
+    parts = urlsplit(value)
+    return (parts.scheme in ('http', 'https') and bool(parts.hostname)
+            and len(value) <= 255 and not any(c.isspace() for c in value))
 
 
 def _looks_like_address(value):

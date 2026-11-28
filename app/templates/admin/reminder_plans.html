@@ -1,0 +1,60 @@
+{% extends 'base.html' %}
+{% import '_stepper.html' as nav %}
+{% block title %}Reminder Plans — Home CMMS{% endblock %}
+{% block page_title %}Reminder Plans{% endblock %}
+
+{% block content %}
+<div class="page-header">
+  <div class="page-heading">
+    {{ nav.back_link('admin.preferences_page', label='Preferences') }}
+    <div>
+      <h1>Reminder Plans</h1>
+      <div class="header-meta">
+        <span class="breadcrumb-path">When work reminds. Each work order and PM picks one, or follows the default.</span>
+      </div>
+    </div>
+  </div>
+  <div class="page-actions">
+    <a href="{{ url_for('admin.create_reminder_plan') }}" class="btn btn-primary">+ New Plan</a>
+  </div>
+</div>
+
+<div class="card">
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Plan</th><th>What it does</th><th class="col-hide-sm">Used by</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for plan in plans %}
+        {% set wos, pms = usage[plan.id] %}
+        <tr>
+          <td>
+            {{ plan.name }}
+            {% if plan.is_default %}<span class="badge badge-active">default</span>{% endif %}
+          </td>
+          <td>{{ plan.summary }}</td>
+          <td class="col-hide-sm">
+            {% if wos or pms %}
+              {{ wos }} work order{{ '' if wos == 1 else 's' }}, {{ pms }} PM{{ '' if pms == 1 else 's' }}
+            {% else %}—{% endif %}
+          </td>
+          <td>
+            {% if plan.is_off %}
+              <span class="text-muted" title="Built in, so Off always means off">Built in</span>
+            {% else %}
+              <a href="{{ url_for('admin.edit_reminder_plan', id=plan.id) }}" class="btn btn-ghost btn-sm">Edit</a>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<p class="field-hint" style="margin-top:12px;">
+  "Used by" counts the records that chose a plan. Everything else follows the
+  default, which you set in Preferences.
+</p>
+{% endblock %}

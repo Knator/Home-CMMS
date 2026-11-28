@@ -118,10 +118,107 @@
     </div>
   </div>
 
+  {# When work reminds, and to whom when nobody is assigned. Plans themselves are
+     edited on their own page — a table of editable plans inside this form would
+     need forms within a form. #}
+  <div class="card" id="reminders">
+    <div class="card-header">
+      <span class="card-title">Reminders</span>
+      <a href="{{ url_for('admin.reminder_plans') }}" class="btn btn-ghost btn-sm">Manage plans</a>
+    </div>
+    <div class="card-body">
+      {% if not email_ready %}
+      <p class="record-notice" style="margin-bottom:14px;">
+        Email is not set up yet, so no reminders can be sent.
+        {% if current_user.is_super_admin %}
+          Set it up under <a href="{{ url_for('admin.settings_page') }}#email">Settings &rsaquo; Email</a>.
+        {% else %}
+          A super admin can set it up under Settings &rsaquo; Email.
+        {% endif %}
+      </p>
+      {% endif %}
+      <div class="setting">
+        <div class="form-group">
+          <label class="checkbox-label">
+            <input type="checkbox" name="reminders_enabled" value="1"
+                   {{ 'checked' if settings.reminders_enabled.value }}>
+            Send reminders
+          </label>
+          <div class="field-hint">
+            Emails people about work that is coming due or overdue, as each work
+            order's reminder plan says. Switching this on counts everything already
+            due or overdue as notified: only reminders that fall from today on are
+            sent, so nothing arrives as a backlog. Work on hold is paused; closed
+            work stops.
+          </div>
+          {% if settings.reminders_enabled.value %}
+            {# `form=`, as with auto-archive below: a form cannot hold another. #}
+            <button type="submit" form="send-reminders-now" class="btn btn-secondary btn-sm"
+                    style="margin-top:8px;">Send due reminders now</button>
+            <span class="field-hint">
+              Sends what is due without waiting for the hourly check or the send hour.
+            </span>
+          {% endif %}
+        </div>
+      </div>
+
+      <div class="setting">
+        <div class="form-group">
+          <label for="reminder_default_plan">Default plan</label>
+          <select id="reminder_default_plan" name="reminder_default_plan" data-describe="default-plan-summary">
+            {% for plan in reminder_plans %}
+              <option value="{{ plan.id }}" data-description="{{ plan.summary }}"
+                      {{ 'selected' if default_plan and plan.id == default_plan.id }}>{{ plan.name }}</option>
+            {% endfor %}
+          </select>
+          <div class="field-hint" id="default-plan-summary">{{ default_plan.summary if default_plan else '' }}</div>
+          <div class="field-hint">
+            Used by every work order and PM that does not choose a plan of its own.
+          </div>
+        </div>
+      </div>
+
+      <div class="setting">
+        <div class="form-group">
+          <label for="reminder_send_hour">Send at</label>
+          <select id="reminder_send_hour" name="reminder_send_hour" class="tiny-select">
+            {% for hour in range(24) %}
+              <option value="{{ hour }}" {{ 'selected' if hour == settings.reminder_send_hour.value }}>{{ '%02d:00' % hour }}</option>
+            {% endfor %}
+          </select>
+          <div class="field-hint">
+            Reminders go out once a day, from this hour on ({{ local_timezone() }}), so
+            nobody is emailed at three in the morning.
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="reminder_unassigned">Unassigned work goes to</label>
+          <select id="reminder_unassigned" name="reminder_unassigned">
+            {% for value, label in unassigned_rules.items() %}
+              <option value="{{ value }}" {{ 'selected' if value == settings.reminder_unassigned.value }}>{{ label }}</option>
+            {% endfor %}
+          </select>
+          <div class="field-hint">
+            Work with someone assigned reminds them. Work with nobody assigned — or
+            assigned to a deactivated account — reminds whoever this names.
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="form-actions">
     <button type="submit" class="btn btn-primary">Save preferences</button>
   </div>
 </form>
+
+{% if settings.reminders_enabled.value %}
+<form method="post" action="{{ url_for('admin.send_reminders_now') }}"
+      id="send-reminders-now" hidden>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+</form>
+{% endif %}
 
 {% if settings.auto_archive_enabled.value %}
 {# Empty and out of the way; the button that submits it sits with the setting

@@ -247,6 +247,24 @@ This guide takes you from a fresh clone to a running, testable app.
   i) CHANGE PASSWORD
      - Top-right > "Change Password" — verify the current-password check.
 
+  j) REMINDERS
+     - Needs email first: Settings > Email (super admin). Fill in "Address of
+       this instance" too, or reminder emails carry no links.
+     - Preferences > Reminders: tick "Send reminders", pick the default plan,
+       the hour they go out, and who hears about unassigned work.
+       Everything already due or overdue when you switch on counts as
+       notified, so nothing arrives as a backlog. "Send due reminders now"
+       sends what is due straight away instead of waiting for the hourly check.
+     - Plans (Preferences > Reminders > Manage plans): Off, Gentle, Standard
+       and Persistent to start with. Off is fixed; the default cannot be
+       deleted; deleting any other moves its records to the default.
+     - Each work order and PM has a Reminders dropdown; "Use default" follows
+       whatever the default is. A PM's plan is copied onto the work orders it
+       generates. The work order page shows the next reminder and what was
+       sent, including any failure.
+     - Assigned work reminds the assignee; one email per person per day lists
+       everything due for them. On hold pauses reminders; closing stops them.
+
 
 --------------------------------------------------------------------------------
  7b. MAINTENANCE (ADMIN)

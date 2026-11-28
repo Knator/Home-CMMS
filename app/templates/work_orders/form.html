@@ -1,5 +1,6 @@
 {% extends layout %}
 {% from '_pickers.html' import add_new, asset_option, job_plan_option, location_option %}
+{% from '_reminders.html' import reminder_picker %}
 {% set is_edit = wo is not none %}
 {% block title %}{{ 'Edit' if is_edit else 'New' }} Work Order — Home CMMS{% endblock %}
 {% block page_title %}{{ 'Edit WO ' + wo.wo_number if is_edit else 'New Work Order' }}{% endblock %}
@@ -49,6 +50,9 @@
                    value="{{ wo.overdue_grace_days if is_edit else default_grace_days() }}">
             <span class="field-hint">Days past the due date before this is flagged overdue.</span>
           </div>
+          {{ reminder_picker(reminder_plans, default_reminder_plan,
+                             wo.reminder_plan_id if is_edit else none,
+                             'Who is reminded is up to the assignee and the Preferences page; this decides when.') }}
           <div class="form-group">
             <label for="completed_date">Completed Date</label>
             <input type="date" id="completed_date" name="completed_date"

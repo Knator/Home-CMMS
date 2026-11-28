@@ -63,6 +63,17 @@ DEFAULTS = {
     'smtp_from_address': ('str', '', None, 'Address email is sent from'),
     'smtp_from_name': ('str', 'Home CMMS', None, 'Name email is sent from'),
     'smtp_verify_tls': ('bool', True, None, "Check the SMTP server's certificate"),
+    # What links in emails point at. The scheduler sends without a request, so
+    # it has no other way to know the address people reach this instance by.
+    'instance_url': ('str', '', None, 'Address of this instance'),
+    # Reminders (app/reminders.py). Off until an admin turns them on.
+    'reminders_enabled': ('bool', False, None, 'Send reminders'),
+    # The local date they were last switched on. Anything that fell due before
+    # it counts as already notified, so switching on does not send a backlog.
+    # Set by the Preferences handler, never typed.
+    'reminders_enabled_on': ('str', '', None, 'Reminders switched on'),
+    'reminder_send_hour': ('int', 7, None, 'Hour reminders are sent'),
+    'reminder_unassigned': ('str', 'admins', None, 'Who hears about unassigned work'),
 }
 
 # What "no limit" means when the limit is switched off. Werkzeug has no

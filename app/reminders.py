@@ -16,7 +16,9 @@ The rules, all of which the tests pin:
     nothing dated before `reminders_enabled_on` is sent.
   * **"Once" means once**: each reminder to each person over each channel is
     recorded, so a restart or an extra scheduler tick cannot repeat it. A failed
-    one is retried on later runs, up to MAX_ATTEMPTS.
+    one is retried on every run for RETRY_FOR (a week) from its first attempt —
+    but only while it is still the current one, so when the server comes back
+    each job sends its latest reminder and nothing an outage left behind.
   * **One message per person per run**, listing everything due for them, so a
     morning with nine overdue jobs is one email and not nine.
 
@@ -25,7 +27,7 @@ slow mail server must not hold a page up for everyone.
 """
 import logging
 from collections import defaultdict, namedtuple
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from flask import current_app, url_for
 from sqlalchemy.orm import joinedload
@@ -43,7 +45,6 @@ from app.models.work_order import WorkOrder
 log = logging.getLogger(__name__)
 
 REMINDABLE_STATUSES = ('open', 'in_progress')
-MAX_ATTEMPTS = 3
 
 UNASSIGNED_RULES = {
     'nobody': 'Nobody',
@@ -150,13 +151,17 @@ def recipients(wo, unassigned=None):
 # ── sending ────────────────────────────────────────────────────────────────
 
 def _history(work_order_ids):
-    """Every delivery for these work orders, keyed as a reminder is identified."""
-    out = defaultdict(list)
+    """The record of each reminder already attempted for these work orders,
+    keyed as a reminder is identified. A sent one wins over a failed one."""
+    out = {}
     if not work_order_ids:
         return out
-    for row in ReminderDelivery.query.filter(
-            ReminderDelivery.work_order_id.in_(work_order_ids)):
-        out[(*row.slot, row.user_id, row.channel)].append(row.status)
+    for row in (ReminderDelivery.query
+                .filter(ReminderDelivery.work_order_id.in_(work_order_ids))
+                .order_by(ReminderDelivery.id)):
+        key = (*row.slot, row.user_id, row.channel)
+        if key not in out or out[key].status != STATUS_SENT:
+            out[key] = row
     return out
 
 
@@ -190,6 +195,9 @@ def send_due_reminders(now=None, any_hour=False):
         return 0
 
     today = now.date()
+    # Records are stamped UTC, like every timestamp; from this run's clock rather
+    # than the wall's, so the retry window follows the same `now` as the rest.
+    attempted = now.astimezone(timezone.utc).replace(tzinfo=None)
     since = enabled_since()
     default = ReminderPlan.default()
 
@@ -203,7 +211,8 @@ def send_due_reminders(now=None, any_hour=False):
 
     history = _history([wo.id for wo, _slot in due])
     unassigned = _rule_recipients(app_settings.get('reminder_unassigned'))
-    batches = defaultdict(list)          # (channel, user id) -> [(wo, slot)]
+    # (channel, user id) -> [(wo, slot, the record of earlier attempts or None)]
+    batches = defaultdict(list)
     people = {}
     for wo, slot in due:
         for user in recipients(wo, unassigned):
@@ -211,16 +220,17 @@ def send_due_reminders(now=None, any_hour=False):
                 address = channel.address_for(user)
                 if not address:
                     continue
-                attempts = history[(wo.id, *slot[:3], user.id, channel.key)]
-                if STATUS_SENT in attempts or attempts.count(STATUS_FAILED) >= MAX_ATTEMPTS:
+                record = history.get((wo.id, *slot[:3], user.id, channel.key))
+                if record is not None and (record.status == STATUS_SENT
+                                           or record.gave_up(attempted)):
                     continue
-                batches[(channel.key, user.id)].append((wo, slot))
+                batches[(channel.key, user.id)].append((wo, slot, record))
                 people[user.id] = (user, address)
 
     sent = 0
     for (channel_key, user_id), items in batches.items():
         user, address = people[user_id]
-        subject, body = compose(user, items, today)
+        subject, body = compose(user, [(wo, slot) for wo, slot, _record in items], today)
         try:
             CHANNELS[channel_key].send(address, subject, body)
             status, error = STATUS_SENT, None
@@ -228,11 +238,16 @@ def send_due_reminders(now=None, any_hour=False):
         except ChannelError as failure:
             status, error = STATUS_FAILED, str(failure)
             log.warning('Reminder to %s over %s failed: %s', address, channel_key, failure)
-        for wo, slot in items:
-            db.session.add(ReminderDelivery(
-                work_order_id=wo.id, kind=slot.kind, due_date=slot.due_date,
-                sequence=slot.sequence, user_id=user.id, address=address,
-                channel=channel_key, status=status, error=error))
+        for wo, slot, record in items:
+            if record is None:
+                record = ReminderDelivery(
+                    work_order_id=wo.id, kind=slot.kind, due_date=slot.due_date,
+                    sequence=slot.sequence, user_id=user.id, channel=channel_key,
+                    attempts=0, created_at=attempted)
+                db.session.add(record)
+            record.attempts += 1
+            record.attempted_at = attempted
+            record.address, record.status, record.error = address, status, error
         # Per person, so one failure cannot undo the record of what did go.
         db.session.commit()
 
@@ -329,7 +344,8 @@ def overview(wo, today=None):
         'next': None,
         'recipients': [],
         'history': (ReminderDelivery.query.filter_by(work_order_id=wo.id)
-                    .order_by(ReminderDelivery.created_at.desc()).limit(10).all()),
+                    .order_by(ReminderDelivery.attempted_at.desc(),
+                              ReminderDelivery.id.desc()).limit(10).all()),
     }
     if plan is None or not plan.sends_anything:
         info['note'] = 'This plan sends no reminders.'
@@ -343,8 +359,11 @@ def overview(wo, today=None):
     else:
         since = enabled_since()
         pending = current_slot(wo, plan, today)
-        sent_slots = {d.slot for d in info['history'] if d.status == STATUS_SENT}
-        if pending and pending.on >= since and (wo.id, *pending[:3]) not in sent_slots:
+        # Given up on counts as settled too, or the page would keep promising
+        # a reminder the scheduler has stopped trying to send.
+        settled = {d.slot for d in info['history']
+                   if d.status == STATUS_SENT or d.gave_up()}
+        if pending and pending.on >= since and (wo.id, *pending[:3]) not in settled:
             info['next'] = pending
         else:
             info['next'] = next_slot(wo, plan, today)

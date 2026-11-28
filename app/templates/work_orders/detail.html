@@ -152,9 +152,10 @@
           {% endif %}
           {% for d in reminders.history %}
             <div class="field-hint">
-              {{ format_datetime(d.created_at, '%Y-%m-%d') }}:
+              {{ format_datetime(d.attempted_at, '%Y-%m-%d') }}:
               {{ 'overdue reminder' if d.kind == 'overdue' else 'heads-up' }} to {{ d.user.label if d.user else d.address }}
-              {% if d.status == 'failed' %}<span class="text-danger">failed — {{ d.error }}</span>{% endif %}
+              {% if d.status == 'failed' %}<span class="text-danger">failed{% if d.attempts > 1 %} {{ d.attempts }} times{% endif %}{% if d.gave_up() %}, given up{% endif %} — {{ d.error }}</span>
+              {%- elif d.attempts > 1 %} <span class="text-muted">(after {{ d.attempts }} attempts)</span>{% endif %}
             </div>
           {% endfor %}
         </div>

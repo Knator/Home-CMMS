@@ -19,12 +19,11 @@ from app import settings as app_settings
 from app.extensions import db as _db
 from app.models.pm import PM
 from app.models.reminder import (
-    KIND_DUE_SOON, KIND_OVERDUE, ReminderDelivery, ReminderPlan, chosen_plan_id,
+    KIND_DUE_SOON, KIND_OVERDUE, RETRY_FOR, ReminderDelivery, ReminderPlan, chosen_plan_id,
 )
 from app.models.work_order import WorkOrder
-from app.reminders import (
-    MAX_ATTEMPTS, current_slot, next_slot, overview, send_due_reminders,
-)
+from app.reminders import current_slot, next_slot, overview, send_due_reminders
+from app.utils import utcnow
 from app.services import archive_work_order, create_work_order, generate_work_order_for_pm
 from tests.conftest import CSRF, make_user, prime_csrf
 from tests.smtp_server import SMTPTestServer
@@ -346,31 +345,72 @@ def test_nothing_is_sent_without_email(app, db, plans, kevin):
     assert deliveries() == []
 
 
-def test_a_failure_is_recorded_and_retried_then_given_up(mailing, kevin, plans, monkeypatch):
-    w = job(due=days(-1), assignee=kevin, plan=plans['Gentle'])
-    app_settings.set_value('smtp_port', 1)                       # nothing listens there
+def smtp_port(port):
+    app_settings.set_value('smtp_port', port)
     _db.session.commit()
-    for hour in range(MAX_ATTEMPTS + 2):
-        run(NOW + timedelta(hours=hour))
-    attempts = deliveries(w)
-    assert [d.status for d in attempts] == ['failed'] * MAX_ATTEMPTS
-    assert 'refused the connection' in attempts[0].error
 
-    app_settings.set_value('smtp_port', mailing.port)
-    _db.session.commit()
-    assert run(NOW + timedelta(hours=10)) == 0                   # given up on, as promised
+
+def test_a_failure_is_retried_for_a_week_then_given_up(mailing, kevin, plans):
+    w = job(due=days(-1), assignee=kevin, plan=plans['Gentle'])
+    smtp_port(1)                                                 # nothing listens there
+    for later in (timedelta(0), timedelta(hours=1), timedelta(days=3),
+                  RETRY_FOR - timedelta(hours=1)):
+        run(NOW + later)
+    [record] = deliveries(w)                                     # one row, however many tries
+    assert (record.status, record.attempts) == ('failed', 4)
+    assert 'refused the connection' in record.error
+
+    run(NOW + RETRY_FOR)                                         # a week on: no fifth try
+    assert deliveries(w)[0].attempts == 4
+    smtp_port(mailing.port)
+    assert run(NOW + RETRY_FOR + timedelta(hours=1)) == 0        # given up on, as promised
+    assert inbox(mailing) == []
+
+
+def test_an_outage_shorter_than_a_week_still_delivers(mailing, kevin, plans):
+    """What the week is for: a mail server down over a long weekend. Three
+    hourly attempts used to give up on a "remind once" job for good."""
+    w = job(due=days(-1), assignee=kevin, plan=plans['Gentle'])
+    smtp_port(1)
+    for hour in range(4):
+        run(NOW + timedelta(hours=hour))
+    run(NOW + timedelta(days=2))
+    smtp_port(mailing.port)
+    assert run(NOW + timedelta(days=6)) == 1
+    [record] = deliveries(w)
+    assert (record.status, record.attempts, record.error) == ('sent', 6, None)
+    assert len(inbox(mailing)) == 1
+
+
+def test_after_an_outage_only_the_latest_reminder_is_sent(mailing, kevin):
+    """Whatever an outage superseded stays unsent: a heads-up whose job has
+    since gone overdue, and an overdue reminder a later one replaced."""
+    w = job(due=days(1), assignee=kevin)          # Standard: heads-up 3 days before, then every 3
+    smtp_port(1)
+    for day in range(6):                          # heads-up current days 0-1, overdue #1 days 2-4,
+        run(NOW + timedelta(days=day))            # overdue #2 from day 5
+    smtp_port(mailing.port)
+    assert run(NOW + timedelta(days=5, hours=1)) == 1
+
+    [message] = inbox(mailing)
+    assert message['message']['Subject'] == 'Overdue: Replace filter'
+    assert [(d.kind, d.sequence, d.status, d.attempts) for d in deliveries(w)] == [
+        (KIND_DUE_SOON, 0, 'failed', 2),
+        (KIND_OVERDUE, 0, 'failed', 3),
+        (KIND_OVERDUE, 1, 'sent', 2),
+    ]
+    # Still inside their week, but no longer current, so never picked up again.
+    assert run(NOW + timedelta(days=6)) == 0
 
 
 def test_a_retry_that_works_is_sent_once(mailing, kevin, plans):
     w = job(due=days(-1), assignee=kevin, plan=plans['Gentle'])
-    app_settings.set_value('smtp_port', 1)
-    _db.session.commit()
+    smtp_port(1)
     run()
-    app_settings.set_value('smtp_port', mailing.port)
-    _db.session.commit()
+    smtp_port(mailing.port)
     assert run(NOW + timedelta(hours=1)) == 1
     assert run(NOW + timedelta(hours=2)) == 0
-    assert [d.status for d in deliveries(w)] == ['failed', 'sent']
+    assert [(d.status, d.attempts) for d in deliveries(w)] == [('sent', 2)]
 
 
 def test_moving_the_due_date_earns_a_fresh_heads_up(mailing, kevin):
@@ -691,6 +731,33 @@ def test_the_work_order_page_shows_what_was_sent_and_what_failed(admin, plans, k
     _db.session.commit()
     body = admin.get(f'/work-orders/{w.id}').get_data(as_text=True)
     assert 'heads-up to kevin' in body and 'failed — server said no' in body
+
+
+def test_the_page_counts_attempts_and_stops_promising_one_given_up(admin, plans, mailing, kevin):
+    """Otherwise "Next: overdue reminder today" would stand for good after the
+    scheduler had stopped trying to send it."""
+    w = job(due=date.today() - timedelta(days=10), assignee=kevin, plan=plans['Gentle'])
+    week_ago = utcnow() - RETRY_FOR - timedelta(hours=1)
+    _db.session.add(ReminderDelivery(
+        work_order_id=w.id, kind=KIND_OVERDUE, due_date=w.due_date, sequence=0,
+        user_id=kevin.id, address='kevin@example.com', channel='email', status='failed',
+        error='server said no', attempts=168, created_at=week_ago, attempted_at=utcnow()))
+    _db.session.commit()
+    body = ' '.join(admin.get(f'/work-orders/{w.id}').get_data(as_text=True).split())
+    assert 'failed 168 times, given up — server said no' in body
+    assert 'Next:' not in body
+    assert 'No more reminders under this plan.' in body
+
+
+def test_the_page_says_when_a_reminder_took_more_than_one_try(admin, plans, mailing, kevin):
+    w = job(due=days(3), assignee=kevin)
+    _db.session.add(ReminderDelivery(
+        work_order_id=w.id, kind=KIND_DUE_SOON, due_date=w.due_date, sequence=0,
+        user_id=kevin.id, address='kevin@example.com', channel='email', status='sent',
+        attempts=3))
+    _db.session.commit()
+    body = ' '.join(admin.get(f'/work-orders/{w.id}').get_data(as_text=True).split())
+    assert 'heads-up to kevin <span class="text-muted">(after 3 attempts)</span>' in body
 
 
 @pytest.mark.parametrize('status, note', [

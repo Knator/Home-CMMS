@@ -264,6 +264,9 @@ This guide takes you from a fresh clone to a running, testable app.
        sent, including any failure.
      - Assigned work reminds the assignee; one email per person per day lists
        everything due for them. On hold pauses reminders; closing stops them.
+     - If the mail server is down, a reminder is retried every hour for up to
+       a week. When it comes back, each job sends only its latest reminder,
+       not everything that piled up meanwhile.
 
 
 --------------------------------------------------------------------------------

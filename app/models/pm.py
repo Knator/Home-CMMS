@@ -35,8 +35,13 @@ class PM(db.Model):
     created_at = db.Column(db.DateTime, default=utcnow)
     updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow)
     created_by = db.Column(db.Integer, db.ForeignKey('users.id'))
+    # The reminder plan for the work orders this PM generates; NULL follows the
+    # default. Copied onto each one, like the priority and the grace.
+    reminder_plan_id = db.Column(db.Integer, db.ForeignKey('reminder_plans.id',
+                                                           ondelete='SET NULL'))
 
     location = db.relationship('Location', foreign_keys=[location_id], backref='pms')
+    reminder_plan = db.relationship('ReminderPlan')
     creator = db.relationship('User', foreign_keys=[created_by])
     generated_work_orders = db.relationship('WorkOrder', backref='source_pm', lazy='dynamic', foreign_keys='WorkOrder.pm_id')
 

@@ -1,0 +1,25 @@
+{# The Reminders picker on the work order and PM forms, so the two cannot drift.
+
+   "Use default" is an empty value — the record follows whatever the default is
+   at the time, so changing the default reaches everything that never chose.
+   The sentence beneath says what the chosen plan will do: rendered here for
+   the choice the page opened with, and updated by initDescribedSelects() as
+   the choice changes. #}
+{% macro reminder_picker(plans, default_plan, chosen_id, hint) %}
+  {% set chosen = (plans | selectattr('id', 'equalto', chosen_id) | first) if chosen_id else none %}
+  {% set default_summary = default_plan.summary if default_plan else 'Sends no reminders.' %}
+  <div class="form-group full">
+    <label for="reminder_plan_id">Reminders</label>
+    <select id="reminder_plan_id" name="reminder_plan_id" data-describe="reminder-plan-summary">
+      <option value="" data-description="{{ default_summary }}" {{ 'selected' if not chosen }}>
+        Use default{{ ' (' ~ default_plan.name ~ ')' if default_plan }}
+      </option>
+      {% for plan in plans %}
+        <option value="{{ plan.id }}" data-description="{{ plan.summary }}"
+                {{ 'selected' if chosen and chosen.id == plan.id }}>{{ plan.name }}</option>
+      {% endfor %}
+    </select>
+    <span class="field-hint plan-summary" id="reminder-plan-summary">{{ chosen.summary if chosen else default_summary }}</span>
+    <span class="field-hint">{{ hint }}</span>
+  </div>
+{% endmacro %}

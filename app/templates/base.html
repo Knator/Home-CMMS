@@ -49,7 +49,7 @@
     {% if current_user.is_admin %}
     <div class="sidebar-section">Admin</div>
     <a href="{{ url_for('admin.users') }}" class="{{ 'active' if request.endpoint == 'admin.users' or request.endpoint == 'admin.create_user' or request.endpoint == 'admin.edit_user' }}">Users</a>
-    <a href="{{ url_for('admin.preferences_page') }}" class="{{ 'active' if request.endpoint == 'admin.preferences_page' }}">Preferences</a>
+    <a href="{{ url_for('admin.preferences_page') }}" class="{{ 'active' if request.endpoint == 'admin.preferences_page' or (request.endpoint and 'reminder_plan' in request.endpoint) }}">Preferences</a>
     {# Server performance and security, and keeping the instance running:
        super admins only. #}
     {% if current_user.is_super_admin %}

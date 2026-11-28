@@ -84,6 +84,17 @@
         </div>
       </div>
       <div class="detail-field">
+        <div class="detail-label">Reminders</div>
+        <div class="detail-value">
+          {% if reminder_plan %}{{ reminder_plan.name }}{% else %}None{% endif %}
+          {% if not pm.reminder_plan %}<span class="text-muted">(default)</span>{% endif %}
+          <div class="field-hint" style="margin-top:4px;">
+            {{ reminder_plan.summary if reminder_plan else 'Sends no reminders.' }}
+            Copied onto each work order this PM generates.
+          </div>
+        </div>
+      </div>
+      <div class="detail-field">
         <div class="detail-label">Schedule Basis</div>
         <div class="detail-value">
           {{ pm.schedule_basis }}

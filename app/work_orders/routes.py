@@ -16,6 +16,8 @@ from app.models.work_order import (
 ARCHIVE_FILTERS = ('hide', 'show', 'only')
 from app.models.asset import Asset
 from app.models.job_plan import JobPlan
+from app.models.reminder import ReminderPlan, chosen_plan_id
+from app.reminders import overview as reminder_overview
 from app.models.location import Location
 from app.models.user import User
 from app.models.attachment import Attachment
@@ -132,6 +134,7 @@ def _form_options(wo=None):
         users=sorted(User.query.filter_by(is_active=True).all(),
                      key=lambda u: u.label.lower()),
         statuses=WO_STATUSES, priorities=WO_PRIORITIES, wo_types=WO_TYPES,
+        reminder_plans=ReminderPlan.ordered(), default_reminder_plan=ReminderPlan.default(),
     )
 
 
@@ -353,6 +356,7 @@ def create():
             assigned_to=parse_int(request.form.get('assigned_to')),
             due_date=parse_date(request.form.get('due_date')),
             overdue_grace_days=parse_int(request.form.get('overdue_grace_days'), minimum=0) or 0,
+            reminder_plan_id=chosen_plan_id(request.form.get('reminder_plan_id')),
             completed_date=completed_date,
             description=request.form.get('description', '').strip() or None,
             notes=request.form.get('notes', '').strip() or None,
@@ -408,7 +412,8 @@ def detail(id):
                            previous_wo=previous, next_wo=following,
                            position=position, total=total,
                            related=related_attachments(wo), tasks=tasks,
-                           materials=wo.materials, tools=wo.tools, today=date.today())
+                           materials=wo.materials, tools=wo.tools, today=date.today(),
+                           reminders=reminder_overview(wo))
 
 
 @bp.route('/<int:id>/edit', methods=['GET', 'POST'])
@@ -439,6 +444,10 @@ def edit(id):
         wo.assigned_to = parse_int(request.form.get('assigned_to'))
         wo.due_date = parse_date(request.form.get('due_date'))
         wo.overdue_grace_days = parse_int(request.form.get('overdue_grace_days'), minimum=0) or 0
+        # Absent means not offered, as with the completion date: a POST that does
+        # not carry the field must not quietly put the job back on the default.
+        if 'reminder_plan_id' in request.form:
+            wo.reminder_plan_id = chosen_plan_id(request.form.get('reminder_plan_id'))
         wo.description = request.form.get('description', '').strip() or None
         wo.notes = request.form.get('notes', '').strip() or None
 

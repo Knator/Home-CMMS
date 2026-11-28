@@ -78,9 +78,9 @@ def card_titles(body):
 
 def test_each_page_holds_its_own_cards(owner_client):
     assert card_titles(owner_client.get('/admin/preferences').get_data(as_text=True)) \
-        == ['Work Orders', 'Preventive Maintenance']
+        == ['Work Orders', 'Preventive Maintenance', 'Reminders']
     assert card_titles(owner_client.get('/admin/settings').get_data(as_text=True)) \
-        == ['Updates', 'Attachments']
+        == ['Updates', 'Attachments', 'Email (SMTP)']
 
 
 def test_it_is_separate_from_maintenance(owner_client):

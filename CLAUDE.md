@@ -870,9 +870,12 @@ Maintenance (which is about keeping the instance running — backups, storage, d
 scheduler):
 
 - **Preferences** (`/admin/preferences`, admins) — how work orders and PMs behave: default
-  overdue grace, archived deletion, auto-archiving, PM stalling and cancellation.
+  overdue grace, archived deletion, auto-archiving, PM stalling and cancellation, and
+  reminders (the switch, default plan, send hour, who hears about unassigned work; the plans
+  themselves on `/admin/reminder-plans`).
 - **Settings** (`/admin/settings`, **super admins only**) — server performance and security:
-  the attachment size limit and the update check.
+  the attachment size limit, the update check, the SMTP server email goes through, and the
+  instance address emailed links are built on.
 
 **Where a new option goes:** anything bearing on what the server accepts, what it reaches
 out to, how hard it can be made to work, or who can get in belongs in **Settings**; how the
@@ -927,7 +930,7 @@ one of those would eventually be missed. Migration `84b7eef551cb` backfills it f
 freshly closed and wait the full window.
 
 The hourly job is registered whether or not the feature is on, because the setting can change
-while the app runs and switching it on should not need a restart. `/admin/settings/auto-archive/run`
+while the app runs and switching it on should not need a restart. `/admin/preferences/auto-archive/run`
 applies the rule immediately, so the effect can be seen rather than waited for.
 
 `allow_archived_deletion` (default on) gates both the Delete button and the route, since a
@@ -956,7 +959,8 @@ It runs on `release` events only; a `workflow_dispatch` rebuild has no release t
 That is why `publish` carries `if: always() && needs.verify.result != 'failure'` — a *skipped*
 dependency would otherwise skip the build too, and break the manual rebuild path.
 
-`app/updates.py` is the **only outbound network call in the application**, which shapes it
+`app/updates.py` is the **only outbound call the application makes on its own** — the other,
+email (`app/mail.py`), goes only to an SMTP server a super admin typed in. That shapes it
 entirely: it is a setting that can be switched off, the answer is cached six hours in the
 settings table (GitHub allows 60 unauthenticated requests an hour), the request has a
 three-second timeout, and every failure is swallowed — an offline instance renders "could not
@@ -966,6 +970,89 @@ user-supplied reaches it, so it adds no SSRF surface, and no request body is sen
 `compare()` is numeric, not lexicographic (1.10.0 is ahead of 1.9.0), treats a leading `v` as
 insignificant, and sorts `1.0.1-dev` *below* `1.0.1`. An unknown or unparseable latest reads
 as "current" rather than crying wolf.
+
+### Email (`app/mail.py`)
+Outgoing mail over SMTP, configured by a super admin in Settings > Email the way Uptime Kuma,
+Immich and LubeLogger do it: server, port, security (`starttls` / `ssl` / `none`), optional
+username and password, From address and name, and whether to verify the certificate. Sent
+with the standard library's `smtplib` — nothing to install. **Everything that sends goes
+through `send_mail()`**, so notifications share one connection path, one timeout and one set
+of error messages.
+
+- **`SEND_TIMEOUT` is short (10 s per network wait)** because the app runs one gunicorn worker:
+  a send hanging on an unreachable server would hold the whole instance. Same reasoning as the
+  regex budget. Notifications should send from the scheduler thread, not inside a request.
+- **Failures become sentences** (`explain()`), naming what to change — the raw
+  `[SSL: WRONG_VERSION_NUMBER]` never says that 587 wants STARTTLS. `_port_hint()` adds the
+  port/security mismatch, the commonest mistake. Note smtplib reports a server that never
+  sends its greeting as *"connection unexpectedly closed"*; the timeout is the exception's
+  `__context__`, which is what `explain()` checks.
+- **Login only when a username is set**: a relay that trusts its network needs none, and many
+  refuse AUTH when offered. Saving with no username also clears the stored password.
+- **The password is stored as entered** in the settings table, as Uptime Kuma and Immich do.
+  Encrypting it with a key kept beside the database protects nothing from whoever holds both,
+  and `rotate_secret_key()` runs on every restore, which would make it unreadable. It is never
+  rendered (the field is blank, "leave blank to keep"), never logged, and kept out of
+  `MailConfig.__repr__`. It *is* in every backup; the form says so.
+- `autocomplete="new-password"` on the password and `off` on the username stop browsers
+  filling the admin's own sign-in into the SMTP fields.
+- `formataddr()` quotes the From name and `EmailMessage` refuses a header containing a line
+  break, so neither field can inject headers; the form also refuses a multi-line From name.
+- **"Save & send test email"** is a second submit button on the Settings form: it saves, then
+  sends with what was saved, so a working test proves exactly what notifications will use, and
+  nothing typed is lost to a separate form. It defaults to the signed-in user's address.
+
+`tests/smtp_server.py` is a small real SMTP server — plain, STARTTLS, or TLS from the first
+byte, with AUTH — so the handshake failures are tested against a real conversation rather
+than a mock that agrees with the code. TLS tests make a self-signed certificate with the
+`openssl` CLI and skip without it.
+
+### Reminders (`app/reminders.py`, `app/models/reminder.py`, `app/channels.py`)
+Two questions answered in two places. **When** a work order reminds is its **reminder plan**;
+**who** is told is the assignee, or for unassigned work whoever Preferences names
+(`reminder_unassigned`: nobody / admins / everyone). A deactivated assignee counts as
+unassigned rather than reminding nobody.
+
+**Plans are presets**, not fields on every record: a heads-up N days before (`before_days`,
+0 = on the day, NULL = none) and an overdue rule (`never` / `once` / `repeat` every
+`repeat_days`, `max_overdue` in all, NULL = until closed). Admins keep a handful under
+Preferences; each form gets one dropdown and `ReminderPlan.summary`, a sentence saying what
+the chosen plan does, kept current by `initDescribedSelects()`. Inheritance follows the grace
+and priority pattern: a PM's `reminder_plan_id` is **copied** onto each work order it generates;
+NULL means "use the default", resolved at send time, so changing the default reaches everything
+that never chose. Deleting a plan sets its records back to NULL (`ON DELETE SET NULL`).
+**Off is a fixed built-in** (`is_off`): it cannot be edited (or it could gain reminders) or
+deleted (or everything set to Off would fall back to the default and start reminding). The
+default cannot be deleted either; exactly one plan is default (`_make_default()`).
+
+The rules `send_due_reminders()` keeps, all pinned in `test_reminders.py`:
+- Only **open and in-progress** work with a due date reminds. **On hold pauses** — the natural
+  snooze — and closed or archived work stops.
+- Overdue is `overdue_from` (grace included), so the email agrees with the red row.
+- **One reminder per job per run, the latest due** (`current_slot()`): a week offline yields
+  one reminder, not seven, and a heads-up that has given way to overdue is never sent late.
+- **Switching on counts everything earlier as notified**: the Preferences handler stamps
+  `reminders_enabled_on` on the off→on transition only, and nothing dated before it is sent.
+  Repeats that fall after it still come.
+- **Sent once**: every reminder to each person over each channel is a `ReminderDelivery`,
+  identified by (work order, kind, **due date**, sequence). Keying on the due date gives a
+  rescheduled job a fresh heads-up; keying per person gives a new assignee the current one.
+  A failure is recorded and retried on later runs, at most `MAX_ATTEMPTS`.
+- **One message per person per run**, listing all their reminders — nine overdue jobs make one
+  email. Sent from the scheduler from `reminder_send_hour` (local) on, never inside a request.
+- Emailed links need `instance_url` (Settings): the scheduler has no request to learn the
+  address from. Without it emails carry no links rather than wrong ones.
+- **"Send due reminders now"** (Preferences, `send_reminders_now`) passes `any_hour=True`:
+  it skips the send hour and nothing else, so a plan can be tried rather than waited for.
+  Its test pins the clock — run after the send hour, an unpinned one proves nothing.
+
+**Channels** (`app/channels.py`) are how a message reaches a person: `is_configured()`,
+`address_for(user)`, `send()`. Email is the only one; ntfy, Pushover, Discord or a Home
+Assistant webhook would be another class there, Uptime Kuma style, with no change to the code
+that decides what is due. Deliveries record their channel, so "once" holds per channel.
+
+Not built yet, deliberately: daily/weekly summaries, a per-person Notifications page (opting
+out, choosing a channel), assignment emails, and a delivery log page.
 
 ### Maintenance (`app/maintenance.py`, `/admin/maintenance`)
 **Super-admin-only** housekeeping, modelled on what self-hosted apps generally need (Home Assistant's

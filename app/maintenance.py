@@ -16,7 +16,7 @@ from flask import current_app
 
 from app.extensions import db
 from app.models.attachment import Attachment, ENTITY_TYPES
-from app.utils import format_file_size, thumbnail_dir, thumbnails_available
+from app.utils import discard_thumbnail, format_file_size, thumbnail_dir, thumbnails_available
 
 log = logging.getLogger(__name__)
 
@@ -324,7 +324,9 @@ def scan_storage():
     if os.path.isdir(thumbs):
         for name in os.listdir(thumbs):
             stem, _, ext = name.rpartition('.')
-            if ext != 'jpg' or not stem.isdigit() or int(stem) not in known_ids:
+            # .failed marks an image that could not be previewed (see
+            # build_thumbnail); removing a live one would decode it again.
+            if ext not in ('jpg', 'failed') or not stem.isdigit() or int(stem) not in known_ids:
                 stray_thumbs.append(name)
                 try:
                     stray_thumb_bytes += os.path.getsize(os.path.join(thumbs, name))
@@ -355,9 +357,7 @@ def clean_storage():
         if os.path.exists(path):
             removed['bytes'] += os.path.getsize(path)
             os.remove(path)
-        thumb = os.path.join(thumbs, f'{att.id}.jpg')
-        if os.path.exists(thumb):
-            os.remove(thumb)
+        discard_thumbnail(att.id)
         db.session.delete(att)
         removed['rows'] += 1
 

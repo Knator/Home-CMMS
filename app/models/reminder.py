@@ -11,6 +11,8 @@ Presets rather than fields on every record: one dropdown per form, and a
 sentence beneath it saying what will happen, is what keeps this from becoming a
 page of knobs.
 """
+from datetime import timedelta
+
 from app.extensions import db
 from app.utils import utcnow
 
@@ -108,6 +110,12 @@ KIND_OVERDUE = 'overdue'
 STATUS_SENT = 'sent'
 STATUS_FAILED = 'failed'
 
+# How long a reminder that will not send keeps being retried, counted from its
+# first attempt. A week rides out a mail server that is down over a long
+# weekend or a holiday; retrying every hour, the old three attempts gave up
+# after an outage of three.
+RETRY_FOR = timedelta(days=7)
+
 
 class ReminderDelivery(db.Model):
     """One reminder to one person over one channel, sent or attempted.
@@ -118,6 +126,10 @@ class ReminderDelivery(db.Model):
     it was about and its place in the sequence: keyed on the due date, so moving
     a job to next month earns it a fresh heads-up rather than counting the old
     one.
+
+    One row per reminder however often it is retried — hourly for a week would
+    otherwise be up to 168 rows each. `created_at` is the first attempt, which
+    the retry window runs from; `attempted_at` the latest.
     """
     __tablename__ = 'reminder_deliveries'
 
@@ -134,13 +146,20 @@ class ReminderDelivery(db.Model):
     channel = db.Column(db.String(20), nullable=False)
     status = db.Column(db.String(10), nullable=False)
     error = db.Column(db.Text)
+    attempts = db.Column(db.Integer, nullable=False, default=1)
     created_at = db.Column(db.DateTime, default=utcnow, nullable=False)
+    attempted_at = db.Column(db.DateTime, default=utcnow, nullable=False)
 
     user = db.relationship('User')
 
     @property
     def slot(self):
         return (self.work_order_id, self.kind, self.due_date, self.sequence)
+
+    def gave_up(self, now=None):
+        """Whether this failed for so long that it will not be tried again."""
+        return (self.status == STATUS_FAILED
+                and (now or utcnow()) - self.created_at >= RETRY_FOR)
 
     def __repr__(self):
         return f'<ReminderDelivery {self.kind} wo={self.work_order_id} {self.status}>'

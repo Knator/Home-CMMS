@@ -174,6 +174,130 @@ def test_deleting_the_owner_drops_thumbnails_too(client, app, db, user, login):
     assert not os.path.exists(path)
 
 
+# ── what a thumbnail may decode ────────────────────────────────────────────
+
+def encoded(fmt, mode='RGB', size=(32, 32)):
+    buf = io.BytesIO()
+    Image.new(mode, size).save(buf, fmt)
+    return buf.getvalue()
+
+
+def thumbnail_state(app, att):
+    """(thumbnail made, failure marked) for an attachment."""
+    from app.utils import thumbnail_failed_path
+    with app.app_context():
+        return (os.path.exists(thumbnail_path(att.id)),
+                os.path.exists(thumbnail_failed_path(att.id)))
+
+
+@pytest.mark.parametrize('fmt, mode', [('JPEG2000', 'RGB'), ('XBM', '1'), ('TIFF', 'RGB')])
+def test_a_disguised_file_never_reaches_its_decoder(client, app, db, asset, user, login, fmt, mode):
+    """Image.open() goes by contents, not name. In October 2026 the JPEG 2000
+    decoder had a heap overflow write, XBM a six-minute stall and TIFF a memory
+    blow-up, all reachable from a file uploaded as photo.jpg."""
+    data = encoded(fmt, mode)
+    # Genuinely that format: left unrestricted, Pillow would decode it.
+    assert Image.open(io.BytesIO(data)).format == fmt
+
+    login()
+    upload(client, asset, 'photo.jpg', data=data)
+    att = Attachment.query.one()
+    client.get(f'/attachments/{att.id}/thumbnail')
+
+    assert thumbnail_state(app, att) == (False, True)
+
+
+def test_a_real_image_under_the_wrong_extension_still_thumbnails(client, app, db, asset, user, login):
+    """The allowlist is every previewable format, not the one the name claims,
+    so a PNG saved as .jpg — common enough from phones and downloads — works."""
+    login()
+    upload(client, asset, 'photo.jpg', data=photo_bytes(fmt='PNG'))
+    att = Attachment.query.one()
+    assert client.get(f'/attachments/{att.id}/thumbnail').status_code == 200
+    assert thumbnail_state(app, att) == (True, False)
+
+
+def test_a_multi_picture_phone_jpeg_still_thumbnails(client, app, db, asset, user, login):
+    """MPO is opened by the JPEG decoder and cannot be named on its own, so
+    allowing JPEG must be enough."""
+    buf = io.BytesIO()
+    Image.new('RGB', (64, 48)).save(buf, 'MPO', save_all=True,
+                                    append_images=[Image.new('RGB', (64, 48))])
+    login()
+    upload(client, asset, 'IMG_0001.jpg', data=buf.getvalue())
+    att = Attachment.query.one()
+    client.get(f'/attachments/{att.id}/thumbnail')
+    assert thumbnail_state(app, att) == (True, False)
+
+
+def test_every_previewable_extension_has_a_decoder(app):
+    """Otherwise adding to IMAGE_EXTENSIONS would offer previews that always fail."""
+    from app.utils import thumbnail_formats
+    known = Image.registered_extensions()
+    with app.app_context():
+        formats = thumbnail_formats()
+    for ext in app.config['IMAGE_EXTENSIONS']:
+        assert known.get(f'.{ext}') in formats, ext
+
+
+# ── failing to make one ────────────────────────────────────────────────────
+
+def test_a_file_that_cannot_be_previewed_is_not_decoded_again(
+        client, app, db, asset, user, login, monkeypatch):
+    login()
+    upload(client, asset, 'broken.jpg', data=b'\xff\xd8\xff' + b'\x00' * 64)
+    att = Attachment.query.one()
+    client.get(f'/attachments/{att.id}/thumbnail')
+
+    opened = []
+    real_open = Image.open
+    monkeypatch.setattr(Image, 'open', lambda *a, **k: opened.append(a) or real_open(*a, **k))
+    client.get(f'/attachments/{att.id}/thumbnail')
+    assert opened == []
+
+
+def test_a_worker_killed_mid_decode_does_not_decode_it_again(
+        client, app, db, asset, user, login, monkeypatch):
+    """What the marker is for. A decoder stalling past gunicorn's timeout, or
+    exhausting memory, gets the worker killed rather than raising — SIGABRT
+    arrives as SystemExit, SIGKILL as nothing at all — so the except clause never
+    runs. With one worker, decoding that file on every page view would keep the
+    whole instance down."""
+    login()
+    upload(client, asset)
+    att = Attachment.query.one()
+
+    def killed(*args, **kwargs):
+        raise SystemExit(1)
+
+    monkeypatch.setattr(Image, 'open', killed)
+    with pytest.raises(SystemExit):
+        client.get(f'/attachments/{att.id}/thumbnail')
+    monkeypatch.undo()
+
+    client.get(f'/attachments/{att.id}/thumbnail')
+    assert thumbnail_state(app, att) == (False, True)
+
+
+def test_a_successful_thumbnail_leaves_no_marker(client, app, db, asset, user, login):
+    login()
+    upload(client, asset)
+    att = Attachment.query.one()
+    client.get(f'/attachments/{att.id}/thumbnail')
+    assert thumbnail_state(app, att) == (True, False)
+
+
+def test_deleting_an_attachment_drops_its_failure_marker(client, app, db, asset, user, login):
+    login()
+    upload(client, asset, 'broken.jpg', data=b'\xff\xd8\xff' + b'\x00' * 64)
+    att = Attachment.query.one()
+    client.get(f'/attachments/{att.id}/thumbnail')
+    assert thumbnail_state(app, att) == (False, True)
+
+    client.post(f'/attachments/{att.id}/delete', data={'csrf_token': CSRF})
+    assert thumbnail_state(app, att) == (False, False)
+
+
 # ── how it appears ─────────────────────────────────────────────────────────
 
 def test_images_render_a_thumbnail_linking_to_the_full_size(client, db, asset, user, login):

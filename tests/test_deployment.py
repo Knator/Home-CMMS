@@ -221,3 +221,17 @@ def test_what_the_app_actually_needs_is_still_there(package):
     """The split must not have dropped a runtime dependency: the app imports
     every one of these, and the container installs nothing else."""
     assert package in requirement_names('requirements.txt')
+
+
+@pytest.mark.parametrize('filename, package, floor', [
+    ('requirements.txt', 'Pillow', (13, 0)),
+    ('Dockerfile', 'gunicorn', (27, 0)),
+])
+def test_floors_stay_above_known_vulnerable_releases(filename, package, floor):
+    """Nothing is locked, so the floor is what keeps a rebuild off a release with
+    a known hole: Pillow 12.3 and older turn a crafted JPEG 2000 upload into a
+    heap overflow write, and gunicorn before 27.0 could be made to smuggle
+    requests."""
+    match = re.search(rf'{package}>=(\d+)\.(\d+)', (ROOT / filename).read_text())
+    assert match, f'{filename} no longer sets a floor for {package}'
+    assert tuple(map(int, match.groups())) >= floor

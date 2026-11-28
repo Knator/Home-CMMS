@@ -54,6 +54,14 @@ file stops including the runtime file, or if the Dockerfile starts installing th
 `gunicorn` is installed by the Dockerfile rather than either file: it is needed only in the
 container, never for `flask run`.
 
+**Nothing is locked**, so a floor is the only thing keeping a rebuild off a release with a
+known hole. Raise it when an advisory lands, with a comment naming it: `Pillow>=13.0`
+(JPEG 2000 heap overflow) and `gunicorn>=27.0` (request smuggling; ASGI parser only, not
+the sync worker used here). `test_floors_stay_above_known_vulnerable_releases` stops one
+being lowered. A raised floor does nothing for a deployment until the image is rebuilt —
+the v1.2.0 image was built 2026-10-03 and still carries Pillow 12.3.0 and the pre-eMudhra
+CA store.
+
 ## Environment Setup
 
 ```bash
@@ -654,6 +662,23 @@ since RGBA cannot be saved as JPEG. Two details that were found the hard way aga
 - `THUMBNAIL_MAX_PIXELS` raises Pillow's ~179 MP decompression-bomb guard, which was
   rejecting legitimate phone panorama/super-resolution shots outright. Raised, not removed.
 
+**Thumbnailing is the one place untrusted bytes meet native code**, so it is fenced twice:
+- `Image.open(formats=thumbnail_formats())` — only the decoders `IMAGE_EXTENSIONS` names.
+  Pillow picks a decoder from a file's **contents**, not its name, so without this a JPEG
+  2000 or XBM file uploaded as `photo.jpg` reached decoders nothing here offers; in October
+  2026 those carried a heap overflow write (GHSA-78g4-xqwv-q3g8) and a six-minute stall
+  (CVE-2026-112901). It is the *union* of previewable formats, not the one the name claims,
+  so a PNG saved as `.jpg` still works. Derived from Pillow's own extension map so the two
+  cannot drift — and **`MPO` cannot be named**: it is opened by the JPEG decoder, so
+  allowing JPEG is what keeps multi-picture phone photos working.
+- `<id>.failed` beside the thumbnail is written **before** decoding and removed only on
+  success. An exception would be easy to remember, but the dangerous files do not raise:
+  a stall past gunicorn's timeout or a memory blow-up gets the worker killed, and with one
+  worker, re-decoding that file on every page view keeps the whole instance down. The
+  marker is checked before the thumbnail, so one cut off mid-save is never served.
+  `scan_storage()` treats a live attachment's marker as wanted, `discard_thumbnail()` drops
+  both files, and **Clear thumbnail cache is the retry** — e.g. after a Pillow upgrade.
+
 Pillow is optional, and the degradation must stay graceful: `thumbnails_available` is
 computed once at startup and exposed as a Jinja global, so **without Pillow the templates
 skip previews entirely** rather than requesting images they cannot shrink. The route also
@@ -1037,7 +1062,15 @@ The rules `send_due_reminders()` keeps, all pinned in `test_reminders.py`:
 - **Sent once**: every reminder to each person over each channel is a `ReminderDelivery`,
   identified by (work order, kind, **due date**, sequence). Keying on the due date gives a
   rescheduled job a fresh heads-up; keying per person gives a new assignee the current one.
-  A failure is recorded and retried on later runs, at most `MAX_ATTEMPTS`.
+  A failure is retried on every run for **`RETRY_FOR` (a week) from its first attempt** — it
+  was three attempts, which with hourly runs gave up on a "remind once" job for good after a
+  three-hour outage. **Only the current reminder is retried**: when the server returns, each
+  job sends its latest, and what the outage superseded (a heads-up since gone overdue, a
+  repeat a later one replaced) stays unsent — that falls out of `current_slot()`, not a
+  special case. **One row per reminder, not per attempt** (`attempts`, `attempted_at`;
+  `created_at` is the first try and anchors the week), or a week of hourly retries is 168
+  rows each. `gave_up()` also settles the slot in `overview()`, so the page stops promising
+  a reminder the scheduler has stopped sending. Migration `b02e2157f30d`.
 - **One message per person per run**, listing all their reminders — nine overdue jobs make one
   email. Sent from the scheduler from `reminder_send_hour` (local) on, never inside a request.
 - Emailed links need `instance_url` (Settings): the scheduler has no request to learn the

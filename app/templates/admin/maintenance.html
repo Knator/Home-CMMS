@@ -385,7 +385,7 @@ cp -r /tmp/restore/uploads/. {{ status.uploads_path }}/</pre>
     <div class="action-row">
       <div>
         <strong>Clear thumbnail cache</strong>
-        <div class="field-hint">Currently {{ format_file_size(status.thumbnail_size) }}. Thumbnails rebuild when next viewed.</div>
+        <div class="field-hint">Currently {{ format_file_size(status.thumbnail_size) }}. Thumbnails rebuild when next viewed, and images that could not be previewed are tried again.</div>
       </div>
       {{ confirm_form(url_for('admin.clear_thumbnails'), 'Clear', 'Clear all cached thumbnails?') }}
     </div>

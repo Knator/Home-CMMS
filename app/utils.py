@@ -290,6 +290,28 @@ def thumbnail_path(attachment_id):
     return os.path.join(thumbnail_dir(), f'{attachment_id}.jpg')
 
 
+def thumbnail_failed_path(attachment_id):
+    """Marks an attachment whose thumbnail was attempted and never finished."""
+    return os.path.join(thumbnail_dir(), f'{attachment_id}.failed')
+
+
+def thumbnail_formats():
+    """The Pillow decoders a thumbnail may use: those IMAGE_EXTENSIONS names, no others.
+
+    Image.open() picks a decoder from a file's contents, not its name, so without
+    this a JPEG 2000 or XBM file uploaded as photo.jpg reaches decoders nothing
+    here meant to offer — and in October 2026 those two carried a heap overflow
+    write and a six-minute stall. Read from Pillow's own extension map so the two
+    cannot drift; an extension Pillow cannot open adds nothing. A real photo under
+    the wrong one of these extensions still works, and so does a multi-picture
+    phone JPEG, which the JPEG decoder opens as MPO.
+    """
+    from PIL import Image
+    known = Image.registered_extensions()
+    named = {known.get(f'.{ext}') for ext in current_app.config['IMAGE_EXTENSIONS']}
+    return sorted(named & set(Image.OPEN))
+
+
 def build_thumbnail(source_path, attachment_id):
     """Generate and cache a thumbnail, returning its path (None if it can't be made).
 
@@ -302,6 +324,10 @@ def build_thumbnail(source_path, attachment_id):
         return None
 
     target = thumbnail_path(attachment_id)
+    failed = thumbnail_failed_path(attachment_id)
+    # Checked before the thumbnail, so one cut off mid-save is never served.
+    if os.path.exists(failed):
+        return None
     if os.path.exists(target):
         return target
 
@@ -310,7 +336,13 @@ def build_thumbnail(source_path, attachment_id):
 
     try:
         os.makedirs(thumbnail_dir(), exist_ok=True)
-        with Image.open(source_path) as img:
+        # Marked before decoding and cleared only on success, so a file that
+        # kills the worker — a decoder stalling past gunicorn's timeout, or
+        # exhausting memory — is not decoded again by every page that shows it.
+        # With one worker, each attempt takes the whole instance down. Clearing
+        # the thumbnail cache (Maintenance) retries them all.
+        open(failed, 'w').close()
+        with Image.open(source_path, formats=thumbnail_formats()) as img:
             # Ask the JPEG decoder for a reduced-scale read before anything
             # touches the pixels. A 200 MP photo would otherwise need ~600 MB of
             # RAM to decode; drafting brings that down by up to 64x.
@@ -324,20 +356,26 @@ def build_thumbnail(source_path, attachment_id):
                 img = background
             img.thumbnail((THUMBNAIL_MAX_PX, THUMBNAIL_MAX_PX), Image.LANCZOS)
             img.save(target, 'JPEG', quality=82, optimize=True)
-        return target
     except Exception:
         current_app.logger.exception('Could not thumbnail attachment %s', attachment_id)
         return None
+    try:
+        os.remove(failed)
+    except FileNotFoundError:    # the cache was cleared meanwhile
+        pass
+    return target
 
 
 def discard_thumbnail(attachment_id):
-    """Drop a cached thumbnail. Safe to call for non-images."""
+    """Drop a cached thumbnail, and any record of failing to make one. Safe to
+    call for non-images."""
     try:
-        path = thumbnail_path(attachment_id)
+        paths = (thumbnail_path(attachment_id), thumbnail_failed_path(attachment_id))
     except RuntimeError:         # outside an app context
         return
-    if os.path.exists(path):
-        os.remove(path)
+    for path in paths:
+        if os.path.exists(path):
+            os.remove(path)
 
 
 def purge_entity_attachments(entity_type, entity_id):

@@ -14,7 +14,7 @@ from tests.conftest import CSRF, make_user
 
 @pytest.fixture
 def admin_login(client, app, login):
-    make_user('boss', role='admin')
+    make_user('boss', role='super_admin')
     login('boss')
     return client
 
@@ -225,6 +225,22 @@ def test_scan_finds_a_stale_thumbnail(client, app, db, admin_login):
     assert '999999.jpg' in report['stray_thumbnails']
 
 
+def test_a_live_attachments_failure_marker_is_not_stale(client, app, db, admin_login):
+    """Cleaning it up would decode a file that already failed — possibly by
+    taking the worker down — all over again."""
+    asset = create_asset(name='Furnace')
+    upload(client, asset)
+    att = Attachment.query.one()
+    with app.app_context():
+        from app.utils import thumbnail_dir
+        os.makedirs(thumbnail_dir(), exist_ok=True)
+        for name in (f'{att.id}.failed', '999999.failed'):
+            open(os.path.join(thumbnail_dir(), name), 'wb').close()
+        report = maintenance.scan_storage()
+    assert f'{att.id}.failed' not in report['stray_thumbnails']
+    assert '999999.failed' in report['stray_thumbnails']
+
+
 def test_cleanup_removes_exactly_what_the_scan_reported(client, app, db, admin_login):
     asset = create_asset(name='Furnace')
     upload(client, asset, 'keeper.pdf')
@@ -307,6 +323,26 @@ def test_clearing_the_thumbnail_cache(client, app, db, admin_login):
         assert not os.path.exists(thumbnail_path(att.id))
     # and it rebuilds on demand
     assert client.get(f'/attachments/{att.id}/thumbnail').status_code == 200
+
+
+def test_clearing_the_thumbnail_cache_retries_failed_previews(client, app, db, admin_login):
+    """The way back for an image that failed under an older Pillow, since a
+    failure is otherwise remembered for good."""
+    asset = create_asset(name='Furnace')
+    client.post(f'/assets/{asset.id}/attachments',
+                data={'file': (io.BytesIO(b'\xff\xd8\xff' + b'\x00' * 64), 'broken.jpg'),
+                      'csrf_token': CSRF},
+                content_type='multipart/form-data')
+    att = Attachment.query.one()
+    client.get(f'/attachments/{att.id}/thumbnail')
+
+    with app.app_context():
+        from app.utils import thumbnail_failed_path
+        marker = thumbnail_failed_path(att.id)
+    assert os.path.exists(marker)
+
+    client.post('/admin/maintenance/clear-thumbnails', data={'csrf_token': CSRF})
+    assert not os.path.exists(marker)
 
 
 def test_sizes_read_sensibly_at_disk_scale():

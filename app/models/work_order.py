@@ -71,6 +71,11 @@ class WorkOrder(db.Model):
     status_changed_at = db.Column(db.DateTime)
     archived_at = db.Column(db.DateTime)
     archived_snapshot = db.Column(db.JSON)
+    # Which reminder plan applies; NULL follows the default. Copied from the PM
+    # when generated from one. SET NULL, so deleting a plan returns its work
+    # orders to the default rather than leaving them pointing at nothing.
+    reminder_plan_id = db.Column(db.Integer, db.ForeignKey('reminder_plans.id',
+                                                           ondelete='SET NULL'))
 
     @validates('status')
     def _stamp_status_change(self, _key, value):
@@ -89,6 +94,7 @@ class WorkOrder(db.Model):
         cascade='all, delete-orphan', order_by='WorkOrderItem.sequence',
     )
     assignee = db.relationship('User', foreign_keys=[assigned_to], backref='assigned_work_orders')
+    reminder_plan = db.relationship('ReminderPlan')
     creator = db.relationship('User', foreign_keys=[created_by], backref='created_work_orders')
 
     @staticmethod

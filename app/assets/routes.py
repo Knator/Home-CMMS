@@ -2,6 +2,7 @@ import os
 
 from flask import render_template, redirect, url_for, flash, request
 from flask_login import login_required, current_user
+from sqlalchemy import func
 
 from app.assets import bp
 from app.extensions import db
@@ -9,10 +10,11 @@ from app.models.asset import Asset, ASSET_CATEGORIES
 from app.models.location import Location
 from app.models.mixins import LIFECYCLE_STATUSES, STATUS_ACTIVE, STATUS_LABELS, STATUS_HELP
 from app.models.attachment import Attachment
-from app.navigation import neighbours, page_number, paginate_tree
+from app.navigation import carried_list_args, neighbours, page_number, paginate_tree
 from app.search import (
     SearchTooSlow, compile_pattern, like_clause, regex_filter, too_slow_message,
 )
+from app.sorting import SortKey, apply_sort, chosen_sort, rank
 
 from app.models.asset_material import AssetMaterial
 from app.services import (
@@ -91,6 +93,23 @@ def _apply_common_fields(asset):
     asset.notes = request.form.get('notes', '').strip() or None
 
 
+# Sortable headings; see app/sorting.py. A register reads oldest number first,
+# unlike work orders, where the newest is what you are after.
+SORTS = {
+    'number':       SortKey(lambda: Asset.asset_number),
+    'name':         SortKey(lambda: func.lower(Asset.name)),
+    'status':       SortKey(lambda: rank(Asset.status, LIFECYCLE_STATUSES)),  # active first
+    'category':     SortKey(lambda: func.lower(Asset.category)),
+    'location':     SortKey(lambda: func.lower(Location.name),
+                            join=lambda q: q.outerjoin(Location, Asset.location_id == Location.id)),
+    # As the column shows it: make, then model. Neither set reads as blank.
+    'make_model':   SortKey(lambda: func.lower(func.trim(
+                        func.coalesce(Asset.make, '').concat(' ').concat(func.coalesce(Asset.model, ''))))),
+    'install_date': SortKey(lambda: Asset.install_date),                       # oldest first
+}
+DEFAULT_ORDER = (Asset.name, Asset.id)
+
+
 def _filtered_assets(args):
     """The asset list exactly as the index page builds it — including the
     hierarchy pass, so the sequence is the depth-first order actually on screen
@@ -119,24 +138,22 @@ def _filtered_assets(args):
     elif search:
         q = q.filter(like_clause(search, Asset.name, Asset.notes))
 
-    matched = q.order_by(Asset.name).all()
+    sorting = chosen_sort(args, SORTS)
+    matched = apply_sort(q, sorting, SORTS, DEFAULT_ORDER).all()
     if pattern is not None:
         try:
             matched = regex_filter(pattern, matched, lambda a: (a.name, a.notes))
         except SearchTooSlow:
             return [], ('slow', None)
 
+    # Sorted by a column, the tree gives way to a flat list in that order: a
+    # sub-assembly sorted by install date cannot also sit under its parent.
+    if sorting:
+        return [(asset, 0) for asset in matched], None
+
     # Filtered first, arranged second: hierarchy_ordered promotes a match whose
     # parent did not match, so a sub-assembly is still found on its own.
     return hierarchy_ordered(matched), None
-
-
-def _list_args():
-    """The filters to carry onto row links — not the page, which the pager owns
-    and which would otherwise pin every link to the page it was clicked from."""
-    args = request.args.to_dict(flat=False)
-    args.pop('page', None)
-    return args
 
 
 @bp.route('/')
@@ -155,14 +172,14 @@ def index():
     location_id = parse_int(request.args.get('location_id'))
     return render_template(
         'assets/list.html', rows=page.items, page=page,
+        sorting=chosen_sort(request.args, SORTS),
         locations=Location.query.order_by(Location.name).all(),
         categories=ASSET_CATEGORIES,
         selected_category=request.args.get('category', ''),
         selected_location=str(location_id) if location_id is not None else '',
         show_all=request.args.get('show', 'active') == 'all',
         search=request.args.get('q', '').strip(),
-        use_regex=bool(request.args.get('regex')),
-        list_args=_list_args(), any_records=any_records,
+        use_regex=bool(request.args.get('regex')), any_records=any_records,
     )
 
 
@@ -193,7 +210,10 @@ def create():
                 'asset', asset.id, f'{asset.name} ({asset.asset_number})',
                 location_id=asset.location_id)
         flash(f'Asset {asset.asset_number} created.', 'success')
-        return redirect(url_for('assets.detail', id=asset.id))
+        # The create form posted to its own URL, so the list's filters
+        # came with it; Back from the new record returns to that list.
+        return redirect(url_for('assets.detail', id=asset.id,
+                                **carried_list_args(request.args)))
 
     return render_template('assets/form.html', **_form_context())
 
@@ -217,7 +237,6 @@ def detail(id):
         blockers=asset_delete_blockers(asset), status_help=STATUS_HELP,
         previous_asset=previous, next_asset=following,
         position=position, total=total,
-        list_args=request.args.to_dict(flat=False),
     )
 
 
@@ -258,7 +277,10 @@ def edit(id):
             return render_template('assets/form.html', **_form_context(asset))
         db.session.commit()
         flash('Asset updated.', 'success')
-        return redirect(url_for('assets.detail', id=id))
+        # Back to the record with the list's filters still attached — the edit
+        # form posted to its own URL, query string and all, so they are here.
+        return redirect(url_for('assets.detail', id=id,
+                                **carried_list_args(request.args)))
 
     return render_template('assets/form.html', **_form_context(asset))
 
@@ -277,13 +299,13 @@ def delete(id):
             "retire it while keeping the history.",
             'error',
         )
-        return redirect(url_for('assets.detail', id=id))
+        return redirect(url_for('assets.detail', id=id, **carried_list_args(request.args)))
 
     purge_entity_attachments(ENTITY, id)
     db.session.delete(asset)
     db.session.commit()
     flash('Asset deleted.', 'success')
-    return redirect(url_for('assets.index'))
+    return redirect(url_for('assets.index', **carried_list_args(request.args)))
 
 
 def _discard_image(asset):

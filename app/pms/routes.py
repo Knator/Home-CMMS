@@ -6,17 +6,22 @@ from flask_login import login_required, current_user
 from app.pms import bp
 from app import settings as app_settings
 from app.extensions import db
+from app.models.asset import Asset
 from app.models.pm import PM
 from app.models.job_plan import JobPlan
+from app.models.reminder import ReminderPlan, chosen_plan_id
+from app.reminders import effective_plan
 from app.models.work_order import WorkOrder, WO_PRIORITIES
 from app.models.attachment import Attachment
+from sqlalchemy import func
 from sqlalchemy.orm import joinedload
 
-from app.navigation import (PAGE_SIZE, empty_page, neighbours,
+from app.navigation import (carried_list_args, PAGE_SIZE, empty_page, neighbours,
                             page_number, paginate_list)
 from app.search import (
     SearchTooSlow, compile_pattern, like_clause, regex_filter, too_slow_message,
 )
+from app.sorting import SortKey, apply_sort, chosen_sort
 
 from app.scheduler import MAX_LEAD_DAYS
 from app.services import generate_work_order_for_pm, selectable_assets, selectable_locations
@@ -35,6 +40,7 @@ def _form_options(pm=None):
         locations=selectable_locations(include_id=pm.location_id if pm else None),
         job_plans=JobPlan.query.order_by(JobPlan.name).all(),
         priorities=WO_PRIORITIES,
+        reminder_plans=ReminderPlan.ordered(), default_reminder_plan=ReminderPlan.default(),
     )
 
 
@@ -66,6 +72,22 @@ def _read_form():
     return name, interval, next_due, from_completion, lead, grace, priority, errors
 
 
+# Sortable headings; see app/sorting.py.
+SORTS = {
+    'name':           SortKey(lambda: func.lower(PM.name)),
+    'asset':          SortKey(lambda: func.lower(Asset.name),
+                              join=lambda q: q.outerjoin(Asset, PM.asset_id == Asset.id)),
+    'interval':       SortKey(lambda: PM.interval_days),
+    # False first: "Fixed interval" before "Last completion", as the labels read.
+    'basis':          SortKey(lambda: PM.schedule_from_completion),
+    'next_due':       SortKey(lambda: PM.next_due_date),                 # soonest first
+    'last_generated': SortKey(lambda: PM.last_generated_date, 'desc'),   # most recent first
+    'status':         SortKey(lambda: PM.is_active, 'desc'),             # active first
+}
+# Soonest due first: the list's normal order, and every sort's tiebreak.
+DEFAULT_ORDER = (PM.next_due_date, PM.id)
+
+
 def _pm_query(args):
     """The filtered query, and the regex pattern if one applies."""
     active_only = args.get('show', 'active') != 'all'
@@ -84,7 +106,7 @@ def _pm_query(args):
     elif search:
         q = q.filter(like_clause(search, PM.name, PM.notes))
 
-    return q.order_by(PM.next_due_date), pattern, None
+    return apply_sort(q, chosen_sort(args, SORTS), SORTS, DEFAULT_ORDER), pattern, None
 
 
 def _regex_texts(pm):
@@ -135,19 +157,17 @@ def index():
         else:
             flash(f'That is not a valid regular expression: {detail_text}', 'error')
 
-    list_args = request.args.to_dict(flat=False)
-    list_args.pop('page', None)
 
     # Only when there is nothing to show: one cheap existence check tells the
     # empty state whether the list is genuinely empty or merely filtered.
     any_records = bool(page.items) or PM.query.first() is not None
 
     return render_template('pms/list.html', pms=page.items, page=page,
+                           sorting=chosen_sort(request.args, SORTS),
                            today=date.today(),
                            active_only=request.args.get('show', 'active') != 'all',
                            search=request.args.get('q', '').strip(),
-                           use_regex=bool(request.args.get('regex')),
-                           list_args=list_args, any_records=any_records)
+                           use_regex=bool(request.args.get('regex')), any_records=any_records)
 
 
 @bp.route('/new', methods=['GET', 'POST'])
@@ -174,6 +194,7 @@ def create():
             generate_lead_days=lead,
             overdue_grace_days=grace,
             wo_priority=priority,
+            reminder_plan_id=chosen_plan_id(request.form.get('reminder_plan_id')),
             is_active=True,
             notes=request.form.get('notes', '').strip() or None,
             created_by=current_user.id,
@@ -181,7 +202,10 @@ def create():
         db.session.add(pm)
         db.session.commit()
         flash('PM schedule created.', 'success')
-        return redirect(url_for('pms.detail', id=pm.id))
+        # The create form posted to its own URL, so the list's filters
+        # came with it; Back from the new record returns to that list.
+        return redirect(url_for('pms.detail', id=pm.id,
+                                **carried_list_args(request.args)))
 
     return render_template('pms/form.html', pm=None, **options)
 
@@ -206,8 +230,8 @@ def detail(id):
     return render_template('pms/detail.html', pm=pm, generated_wos=generated_wos,
                            previous_pm=previous, next_pm=following,
                            position=position, total=total,
-                           list_args=request.args.to_dict(flat=False),
                            stalled_by=blocker,
+                           reminder_plan=effective_plan(pm),
                            attachments=attachments, today=date.today())
 
 
@@ -235,6 +259,8 @@ def edit(id):
         pm.generate_lead_days = lead
         pm.overdue_grace_days = grace
         pm.wo_priority = priority
+        if 'reminder_plan_id' in request.form:
+            pm.reminder_plan_id = chosen_plan_id(request.form.get('reminder_plan_id'))
         pm.is_active = bool(request.form.get('is_active'))
         pm.notes = request.form.get('notes', '').strip() or None
         # Switching to a floating schedule re-anchors straight away, so the
@@ -242,7 +268,10 @@ def edit(id):
         pm.reschedule_from_completion()
         db.session.commit()
         flash('PM schedule updated.', 'success')
-        return redirect(url_for('pms.detail', id=id))
+        # Back to the record with the list's filters still attached — the edit
+        # form posted to its own URL, query string and all, so they are here.
+        return redirect(url_for('pms.detail', id=id,
+                                **carried_list_args(request.args)))
 
     return render_template('pms/form.html', pm=pm, **options)
 
@@ -256,7 +285,7 @@ def delete(id):
     db.session.delete(pm)
     db.session.commit()
     flash('PM schedule deleted.', 'success')
-    return redirect(url_for('pms.index'))
+    return redirect(url_for('pms.index', **carried_list_args(request.args)))
 
 
 @bp.route('/<int:id>/generate', methods=['POST'])

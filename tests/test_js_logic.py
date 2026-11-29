@@ -296,3 +296,19 @@ def test_common_phone_widths_with_a_capped_list(viewport):
     width = viewport - 16
     left, right = list_box(30, width, viewport)
     assert left >= 8 and right <= viewport - 8, (viewport, left, right)
+
+
+# ── described selects (the sentence under a reminder plan picker) ──────────
+
+def test_the_description_follows_the_chosen_option():
+    assert run('''
+        function option(text) { return { getAttribute: (k) => k === 'data-description' ? text : null }; }
+        selectedDescription({ selectedIndex: 1, options: [option('Default'), option('Gentle')] })
+    ''') == 'Gentle'
+
+
+def test_an_option_without_a_description_clears_it():
+    assert run('''
+        selectedDescription({ selectedIndex: 0,
+                              options: [{ getAttribute: () => null }] })
+    ''') == ''

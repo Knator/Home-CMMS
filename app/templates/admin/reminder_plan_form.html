@@ -1,0 +1,102 @@
+{% extends 'base.html' %}
+{% set is_edit = plan is not none %}
+{% block title %}{{ 'Edit' if is_edit else 'New' }} Reminder Plan — Home CMMS{% endblock %}
+{% block page_title %}{{ 'Edit' if is_edit else 'New' }} Reminder Plan{% endblock %}
+
+{% block content %}
+{# After a rejected save the route re-renders, so each field reads back what was
+   submitted before falling back to what is stored. `request.form` is empty on
+   a GET. #}
+{% set sent = request.form %}
+{% set overdue = sent.get('overdue', plan.overdue if is_edit else 'once') %}
+<div class="form-shell" style="--shell-max: 560px;">
+  <div class="card">
+    <div class="card-body">
+      <form method="post" data-warn-unsaved>
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="form-grid">
+          <div class="form-group full">
+            <label for="name">Name *</label>
+            <input type="text" id="name" name="name" maxlength="60" required
+                   value="{{ sent.get('name', plan.name if is_edit else '') }}">
+          </div>
+
+          <div class="form-group full">
+            <label for="before_days">Heads-up before it is due (days)</label>
+            <input type="number" id="before_days" name="before_days" min="0" max="365"
+                   class="tiny-number"
+                   value="{{ sent.get('before_days', plan.before_days if is_edit and plan.before_days is not none else '') }}">
+            <span class="field-hint">0 sends it on the due date. Leave blank for no heads-up.</span>
+          </div>
+
+          <div class="form-group full">
+            <label for="overdue">When it is overdue</label>
+            <select id="overdue" name="overdue">
+              {% for value, label in overdue_modes.items() %}
+                <option value="{{ value }}" {{ 'selected' if overdue == value }}>{{ label }}</option>
+              {% endfor %}
+            </select>
+            <span class="field-hint">
+              Overdue means what the red row means: past the due date and its grace.
+            </span>
+          </div>
+
+          <div class="form-group">
+            <label for="repeat_days">Repeat every (days)</label>
+            <input type="number" id="repeat_days" name="repeat_days" min="1" max="365"
+                   class="tiny-number"
+                   value="{{ sent.get('repeat_days', plan.repeat_days if is_edit and plan.repeat_days else '') }}">
+          </div>
+          <div class="form-group">
+            <label for="max_overdue">Stop after (reminders)</label>
+            <input type="number" id="max_overdue" name="max_overdue" min="1" max="100"
+                   class="tiny-number"
+                   value="{{ sent.get('max_overdue', plan.max_overdue if is_edit and plan.max_overdue else '') }}">
+          </div>
+          <div class="form-group full">
+            <span class="field-hint" style="margin-top:-8px;">
+              Only for "Remind repeatedly". "Stop after" counts every overdue
+              reminder, the first included; leave it blank to keep reminding
+              until the work is closed.
+            </span>
+          </div>
+        </div>
+        <div class="form-actions mt-1">
+          <button type="submit" class="btn btn-primary">{{ 'Save Plan' if is_edit else 'Create Plan' }}</button>
+          <a href="{{ url_for('admin.reminder_plans') }}" class="btn btn-secondary">Cancel</a>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  {% if is_edit %}
+    {% set wos, pms = usage %}
+    {% if plan.is_default %}
+    <div class="protected-zone">
+      <h3>This is the default plan</h3>
+      <p>It cannot be deleted while it is the default. Make another plan the
+         default in Preferences first.</p>
+    </div>
+    {% else %}
+    <div class="danger-zone">
+      <h3>Delete Plan</h3>
+      <p class="text-muted" style="margin-bottom:10px;">
+        {% if wos or pms %}
+          {{ wos }} work order{{ '' if wos == 1 else 's' }} and {{ pms }} PM{{ '' if pms == 1 else 's' }}
+          use this plan. Deleting it moves them to the default.
+        {% else %}
+          Nothing has chosen this plan.
+        {% endif %}
+      </p>
+      {# The plan name is user-supplied, so the confirmation goes in
+         data-confirm and never into an inline handler. #}
+      <form method="post" action="{{ url_for('admin.delete_reminder_plan', id=plan.id) }}"
+            data-confirm="Delete the reminder plan '{{ plan.name }}'? Anything using it will follow the default.">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit" class="btn btn-danger btn-sm">Delete Plan</button>
+      </form>
+    </div>
+    {% endif %}
+  {% endif %}
+</div>
+{% endblock %}

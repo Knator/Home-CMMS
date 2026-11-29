@@ -20,7 +20,7 @@ WORKDIR /app
 
 # Dependencies first so application edits do not invalidate this layer.
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt gunicorn
+RUN pip install --no-cache-dir -r requirements.txt "gunicorn>=27.0"
 
 COPY . .
 

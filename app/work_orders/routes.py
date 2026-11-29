@@ -14,7 +14,11 @@ from app.models.work_order import (
 # completed or cancelled *and* archived or not, the way Maximo pairs a status
 # with its history flag.
 ARCHIVE_FILTERS = ('hide', 'show', 'only')
+from app.models.asset import Asset
 from app.models.job_plan import JobPlan
+from app.models.reminder import ReminderPlan, chosen_plan_id
+from app.reminders import overview as reminder_overview
+from app.models.location import Location
 from app.models.user import User
 from app.models.attachment import Attachment
 from app.models.mixins import ITEM_MATERIAL, ITEM_TOOL
@@ -24,14 +28,16 @@ from app.services import (
     record_materials_on_asset, related_attachments, selectable_assets,
     selectable_locations, sync_pm_schedule,
 )
+from sqlalchemy import func
 from sqlalchemy.orm import joinedload
 
-from app.navigation import (PAGE_SIZE, empty_page, neighbours,
+from app.navigation import (carried_list_args, PAGE_SIZE, empty_page, neighbours,
                             page_number, paginate_list)
 from app.search import (
     SearchTooSlow, compile_pattern, like_clause, regex_filter, too_slow_message,
 )
 from app.settings import archived_deletion_allowed
+from app.sorting import SortKey, apply_sort, chosen_sort, rank
 from app.utils import (
     validate_csrf, purge_entity_attachments, store_uploads, named_uploads, upload_rows_from_form,
     parse_date, parse_int, choice,
@@ -128,6 +134,7 @@ def _form_options(wo=None):
         users=sorted(User.query.filter_by(is_active=True).all(),
                      key=lambda u: u.label.lower()),
         statuses=WO_STATUSES, priorities=WO_PRIORITIES, wo_types=WO_TYPES,
+        reminder_plans=ReminderPlan.ordered(), default_reminder_plan=ReminderPlan.default(),
     )
 
 
@@ -142,6 +149,25 @@ def _chosen(param, allowed, args=None):
     """
     source = request.args if args is None else args
     return [value for value in source.getlist(param) if value in allowed]
+
+
+# Sortable headings; see app/sorting.py. The first direction of each is
+# whichever end is most likely wanted first.
+SORTS = {
+    'number':    SortKey(lambda: WorkOrder.wo_number, 'desc'),        # newest first
+    'title':     SortKey(lambda: func.lower(WorkOrder.title)),
+    'type':      SortKey(lambda: WorkOrder.wo_type),
+    'status':    SortKey(lambda: rank(WorkOrder.status, WO_STATUSES)),           # open first
+    'priority':  SortKey(lambda: rank(WorkOrder.priority, WO_PRIORITIES), 'desc'),  # critical first
+    'asset':     SortKey(lambda: func.lower(Asset.name),
+                         join=lambda q: q.outerjoin(Asset, WorkOrder.asset_id == Asset.id)),
+    'location':  SortKey(lambda: func.lower(Location.name),
+                         join=lambda q: q.outerjoin(Location, WorkOrder.location_id == Location.id)),
+    'due':       SortKey(lambda: WorkOrder.due_date),                 # soonest first
+    'completed': SortKey(lambda: WorkOrder.completed_date, 'desc'),   # most recent first
+}
+# Newest first: the list's normal order, and every sort's tiebreak.
+DEFAULT_ORDER = (WorkOrder.created_at.desc(), WorkOrder.id.desc())
 
 
 def _work_order_query(args):
@@ -195,7 +221,7 @@ def _work_order_query(args):
     elif archived == 'only':
         q = q.filter(WorkOrder.archived_at.isnot(None))
 
-    return q.order_by(WorkOrder.created_at.desc()), pattern, None
+    return apply_sort(q, chosen_sort(args, SORTS), SORTS, DEFAULT_ORDER), pattern, None
 
 
 def _regex_texts(wo):
@@ -276,8 +302,6 @@ def index():
     # The page number is not carried onto row links or the pager's other filters
     # — it is set by the pager itself, and keeping it here would pin every link
     # to the page you happened to be on.
-    list_args = request.args.to_dict(flat=False)
-    list_args.pop('page', None)
 
     # Only when there is nothing to show: one cheap existence check tells the
     # empty state whether the list is genuinely empty or merely filtered.
@@ -295,8 +319,8 @@ def index():
         archive_filters=ARCHIVE_FILTERS, selected_archived=archived,
         selected_due=request.args.get('due', '') if request.args.get('due') in DUE_FILTERS else '',
         soon_days=OVERDUE_SOON_DAYS,
-        today=date.today(),
-        list_args=list_args, any_records=any_records,
+        sorting=chosen_sort(request.args, SORTS),
+        today=date.today(), any_records=any_records,
     )
 
 
@@ -332,6 +356,7 @@ def create():
             assigned_to=parse_int(request.form.get('assigned_to')),
             due_date=parse_date(request.form.get('due_date')),
             overdue_grace_days=parse_int(request.form.get('overdue_grace_days'), minimum=0) or 0,
+            reminder_plan_id=chosen_plan_id(request.form.get('reminder_plan_id')),
             completed_date=completed_date,
             description=request.form.get('description', '').strip() or None,
             notes=request.form.get('notes', '').strip() or None,
@@ -352,7 +377,10 @@ def create():
         if sync_pm_schedule(wo):
             db.session.commit()
         flash(f'Work order {wo.wo_number} created.', 'success')
-        return redirect(url_for('work_orders.detail', id=wo.id))
+        # The create form posted to its own URL, so the list's filters
+        # came with it; Back from the new record returns to that list.
+        return redirect(url_for('work_orders.detail', id=wo.id,
+                                **carried_list_args(request.args)))
 
     return render_template('work_orders/form.html', wo=None, **options)
 
@@ -383,9 +411,9 @@ def detail(id):
     return render_template('work_orders/detail.html', wo=wo, attachments=attachments,
                            previous_wo=previous, next_wo=following,
                            position=position, total=total,
-                           list_args=request.args.to_dict(flat=False),
                            related=related_attachments(wo), tasks=tasks,
-                           materials=wo.materials, tools=wo.tools, today=date.today())
+                           materials=wo.materials, tools=wo.tools, today=date.today(),
+                           reminders=reminder_overview(wo))
 
 
 @bp.route('/<int:id>/edit', methods=['GET', 'POST'])
@@ -416,6 +444,10 @@ def edit(id):
         wo.assigned_to = parse_int(request.form.get('assigned_to'))
         wo.due_date = parse_date(request.form.get('due_date'))
         wo.overdue_grace_days = parse_int(request.form.get('overdue_grace_days'), minimum=0) or 0
+        # Absent means not offered, as with the completion date: a POST that does
+        # not carry the field must not quietly put the job back on the default.
+        if 'reminder_plan_id' in request.form:
+            wo.reminder_plan_id = chosen_plan_id(request.form.get('reminder_plan_id'))
         wo.description = request.form.get('description', '').strip() or None
         wo.notes = request.form.get('notes', '').strip() or None
 
@@ -449,7 +481,10 @@ def edit(id):
         sync_pm_schedule(wo)
         db.session.commit()
         flash('Work order updated.', 'success')
-        return redirect(url_for('work_orders.detail', id=id))
+        # Back to the record with the list's filters still attached — the edit
+        # form posted to its own URL, query string and all, so they are here.
+        return redirect(url_for('work_orders.detail', id=id,
+                                **carried_list_args(request.args)))
 
     return render_template('work_orders/form.html', wo=wo, **options)
 
@@ -465,12 +500,12 @@ def delete(id):
     if wo.is_archived and not archived_deletion_allowed():
         flash('Deleting archived work orders is switched off in Settings.',
               'error')
-        return redirect(url_for('work_orders.detail', id=id))
+        return redirect(url_for('work_orders.detail', id=id, **carried_list_args(request.args)))
     purge_entity_attachments(ENTITY, id)
     db.session.delete(wo)
     db.session.commit()
     flash('Work order deleted.', 'success')
-    return redirect(url_for('work_orders.index'))
+    return redirect(url_for('work_orders.index', **carried_list_args(request.args)))
 
 
 @bp.route('/<int:id>/archive', methods=['POST'])

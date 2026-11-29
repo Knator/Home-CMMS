@@ -441,6 +441,25 @@ tbody td {
 tbody tr:last-child td { border-bottom: none; }
 tbody tr:hover { background: var(--surface-subtle); }
 
+/* Sortable headings (_sort.html). The heading keeps its own look — the link
+   inherits colour and case — so a sortable table does not read as a row of
+   links; the faint arrows are the cue, and darken on hover. */
+thead th.sortable { padding: 0; }
+.sort-link {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 12px;
+  color: inherit;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.sort-link:hover, .sort-link.is-sorted { color: var(--text-primary); }
+.sort-arrow { width: 7px; height: 10px; flex: none; fill: currentColor; }
+.sort-arrow path { opacity: .25; }
+.sort-link:hover .sort-arrow path { opacity: .5; }
+.sort-arrow path.on, .sort-link:hover .sort-arrow path.on { opacity: 1; }
+
 a.row-link { color: var(--text-primary); text-decoration: none; font-weight: 500; }
 a.row-link:hover { color: var(--accent); }
 
@@ -547,6 +566,7 @@ textarea { resize: vertical; min-height: 90px; }
 }
 
 .detail-field { padding: 8px 0; border-bottom: 1px solid var(--border-subtle); }
+.detail-field.full { grid-column: 1 / -1; }
 .detail-label { font-size: 11px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: .4px; margin-bottom: 3px; }
 .detail-value { font-size: 13px; color: var(--text-primary); }
 .detail-value.empty { color: var(--text-muted); font-style: italic; }
@@ -1262,6 +1282,7 @@ body.nav-open .nav-toggle-bars::after  { transform: translateY(-6px) rotate(-45d
   .table-wrap { -webkit-overflow-scrolling: touch; }
   .table-wrap table { min-width: 560px; }
   thead th, tbody td { padding: 9px 10px; }
+  .sort-link { padding: 9px 10px; }
 
   /* Repeatable rows stack; the drag handle and controls sit on their own line. */
   .repeat-row,
@@ -1491,6 +1512,7 @@ a.attachment-icon:hover {
 .inline-form { display: flex; align-items: center; gap: 8px; }
 .inline-label { margin-bottom: 0; }
 .tiny-number { width: 64px !important; }
+.tiny-select { width: auto !important; min-width: 96px; }
 
 .scan-ok { color: var(--tone-green-text); font-size: 13px; }
 .scan-list { margin-left: 18px; font-size: 13px; line-height: 1.7; }
@@ -1782,6 +1804,24 @@ body.embedded { background: var(--card-bg); }
 /* The hint explains the setting; it should not be part of the label, or
    clicking it toggles the checkbox. Indented to the checkbox's text instead. */
 .setting .checkbox-label + .field-hint { margin-left: 24px; }
+
+/* The Email card's fields sit in a grid rather than one .setting per row, so
+   the hint indent has to be said again there. */
+.form-grid .checkbox-label + .field-hint { margin-left: 24px; }
+
+/* The test-email row under the SMTP fields: the address and its button on one
+   line, wrapping on a phone, set apart from the settings it exercises. */
+.mail-test {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px 12px;
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border-subtle);
+}
+.mail-test .form-group { flex: 1 1 240px; }
+.mail-test .field-hint { flex-basis: 100%; }
 
 /* ── Password requirements hint ──
    A `?` that reveals the rules on hover and on keyboard focus. Not a `title`

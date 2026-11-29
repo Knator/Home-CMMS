@@ -1,5 +1,6 @@
 {% extends layout %}
 {% from '_pickers.html' import add_new, asset_option, job_plan_option, location_option %}
+{% from '_reminders.html' import reminder_picker %}
 {% set is_edit = pm is not none %}
 {% block title %}{{ 'Edit' if is_edit else 'New' }} PM Schedule — Home CMMS{% endblock %}
 {% block page_title %}{{ 'Edit' if is_edit else 'New' }} PM Schedule{% endblock %}
@@ -82,6 +83,9 @@
                    value="{{ pm.overdue_grace_days if is_edit else default_grace_days() }}">
             <span class="field-hint">Days past the due date before this PM is flagged overdue.</span>
           </div>
+          {{ reminder_picker(reminder_plans, default_reminder_plan,
+                             pm.reminder_plan_id if is_edit else none,
+                             'Copied onto each work order this PM generates, where it can still be changed for that one job.') }}
           <div class="form-group full">
             <label class="checkbox-label" for="schedule_from_completion">
               <input type="checkbox" id="schedule_from_completion" name="schedule_from_completion"
@@ -110,9 +114,9 @@
         <div class="form-actions mt-1">
           <button type="submit" class="btn btn-primary">{{ 'Save Changes' if is_edit else 'Create PM Schedule' }}</button>
           {% if is_edit %}
-            <a href="{{ url_for('pms.detail', id=pm.id) }}" class="btn btn-secondary">Cancel</a>
+            <a href="{{ url_for('pms.detail', id=pm.id, **list_args) }}" class="btn btn-secondary">Cancel</a>
           {% else %}
-            <a href="{{ url_for('pms.index') }}" class="btn btn-secondary">Cancel</a>
+            <a href="{{ url_for('pms.index', **list_args) }}" class="btn btn-secondary">Cancel</a>
           {% endif %}
         </div>
       </form>

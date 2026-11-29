@@ -37,7 +37,9 @@ public API specification advertise an attacker's server. Nothing is lost by drop
 a proxy passes the real `Host` through. `test_proxy_headers.py` pins both halves.
 
 `create_admin.py` takes `--username/--email/--password` or `ADMIN_*`, plus `--if-missing` so
-the entrypoint can run it on every start.
+the entrypoint can run it on every start. It creates a **super admin**, and `--promote
+USERNAME` makes an existing account one — the way back in when nobody who can sign in is.
+Shell access to the instance already means holding the database, so neither is an escalation.
 
 ## Dependencies
 `requirements.txt` is **runtime only** — it is what the Docker image installs, so anything
@@ -51,6 +53,14 @@ file stops including the runtime file, or if the Dockerfile starts installing th
 
 `gunicorn` is installed by the Dockerfile rather than either file: it is needed only in the
 container, never for `flask run`.
+
+**Nothing is locked**, so a floor is the only thing keeping a rebuild off a release with a
+known hole. Raise it when an advisory lands, with a comment naming it: `Pillow>=13.0`
+(JPEG 2000 heap overflow) and `gunicorn>=27.0` (request smuggling; ASGI parser only, not
+the sync worker used here). `test_floors_stay_above_known_vulnerable_releases` stops one
+being lowered. A raised floor does nothing for a deployment until the image is rebuilt —
+the v1.2.0 image was built 2026-10-03 and still carries Pillow 12.3.0 and the pre-eMudhra
+CA store.
 
 ## Environment Setup
 
@@ -231,6 +241,8 @@ Write paths shared by the routes and the scheduler. **Never insert a `WorkOrder`
   history. Returns human-readable reasons; empty means safe to delete. **Both delete
   routes must consult these**, and the detail templates swap the delete button for a
   "change status instead" panel when non-empty.
+- `user_delete_blockers(user)` / `delete_user(user)` — the same rule for accounts; see
+  Deleting users. `delete_user()` raises `UserInUse` rather than trusting its caller.
 - `selectable_locations(include_id)` / `selectable_assets(include_id)` — Active-only
   pickers. `include_id` keeps whatever a record already points at in the list, so
   editing an old work order whose asset was since decommissioned doesn't silently blank
@@ -301,6 +313,40 @@ The filter menus are `<details>` plus checkboxes, both native, so the whole thin
 JavaScript off; only the appearance is CSS. The summary reports the current choice, because a
 collapsed filter that does not say what it is doing is worse than no filter. Archived stays a
 single tri-state select: it is orthogonal to the rest.
+
+### Sorting lists (`app/sorting.py`)
+Every list — work orders, job plans, PMs, assets, locations, users and the sign-in log —
+sorts by clicking a heading. It is done in **SQL before the page is cut**: the browser holds
+fifty rows, so sorting there would only rearrange page one. A heading is a plain link adding
+`sort` and `dir`, which therefore ride in `list_args` like any filter: onto row links, the
+pager and Back, and a record's previous/next arrows follow the same order because each list
+builds its sequence from the same query.
+
+Each route declares `SORTS = {key: SortKey(expression, first, join)}`; nothing from the
+request reaches SQL except by naming a key, and an unknown key falls back to the list's
+normal order. `first` is the direction of a first click — soonest due, highest priority, most
+recent completion, largest count. `expression` is a callable so counts can be correlated
+subqueries (job plan tasks/materials/tools/duration, a location's assets) built at request
+time; `join` is always an **outer** join, or rows with nothing there would vanish.
+
+Status and priority sort by **rank in the vocabulary** (`rank()`), not alphabetically —
+alphabetical priority is "critical, high, low, medium". Text sorts on `lower()`. Blanks count
+as the **lowest value** — first ascending, last descending — so either end is one click
+away, including "every work order with no asset"; stated with `nulls_first()`/`nulls_last()`
+rather than left to the dialect. `apply_sort()` ends every sort with the list's `DEFAULT_ORDER`,
+which must end in an id: without a unique last key, rows that tie have no fixed order between
+page loads, so one can appear on two pages and another on neither.
+
+**The hierarchies are a tree only in their own order.** Sorted by a column, assets and
+locations become a flat list in that order — a sub-assembly sorted by install date cannot also
+sit under its parent — and `tree_link()` ("Show as tree") drops `sort`/`dir` while keeping the
+filters.
+
+`_sort.html` holds `sort_th()` (link, `aria-sort`, arrows), `sort_fields()` — hidden inputs
+the filter form needs, since a GET form submits only its own fields and would otherwise drop
+the order — `clear_link()` and `tree_link()`. Changing the sort returns to page one (`page` is
+never carried). Clear drops the filters but keeps the order. The sign-in log's pager says
+Newer/Older only while unsorted.
 
 ### PM Scheduler (`app/scheduler.py`)
 `run_pm_check(app)` runs hourly. It finds active PMs where `next_due_date <= today` and `last_generated_date` is either NULL or not today (the explicit `IS NULL` matters — SQL treats `NULL != today` as NULL, which would skip brand-new PMs). Each PM commits independently and failures are logged and skipped, so one bad PM can't discard the rest of the pass.
@@ -378,7 +424,8 @@ regenerate every day until someone completed the work.
 `PM.advance_schedule()` anchors the next due date to the **previous due date**, not to the day it ran, so a late tick or a manual "Generate WO Now" doesn't shift every future occurrence. If a PM is several intervals overdue, whole intervals are skipped — one catch-up WO, not a backlog.
 
 ### First-run setup (`app/setup/`)
-While `User.query.count() == 0`, `/setup` offers to create the first administrator and a
+While `User.query.count() == 0`, `/setup` offers to create the first administrator — a super
+admin — and a
 `before_request` gate redirects everything else there (the API answers 503 JSON; the public
 API docs stay reachable). One account closes it permanently — the POST re-checks inside the
 request so two simultaneous visitors cannot both become admin.
@@ -388,6 +435,60 @@ residual risk: until the account exists, whoever reaches the page first gets it.
 in increasing order of strictness: a loud warning logged on every start while it is open;
 `SETUP_WINDOW_MINUTES` to bound the window Portainer-style; or `ADMIN_*` env vars, which
 create the account before anything listens and close the window entirely.
+
+### Roles
+Three, each including the one below: `user` works with records, `admin` also has users and
+Preferences (`@admin_required`), `super_admin` also has **Settings** and **Maintenance** —
+backups, restore, the database, the sign-in log (`@super_admin_required`). `ROLES` in `app/models/user.py` is
+ordered most privileged first, which is also how they sort and are offered. `is_admin` is
+true for both admin roles; `is_super_admin` for the top one only.
+
+The gate is on the routes; the sidebar link is hidden as well. `test_super_admin.py` finds
+every rule under `/admin/maintenance` and `/admin/sign-in-attempts` from the URL map and
+requests each as an admin, so **a new Maintenance route left on `@admin_required` fails the
+build**.
+
+The escalation rules are what make the gate mean anything. `assignable_roles` never includes
+a role above the user's own, so an admin can neither grant super admin nor take it for
+themselves; the form only offers what is assignable and the routes refuse the rest.
+`_refuse_if_outranked()` stops an admin editing, deactivating, or issuing or revoking tokens
+for a super admin — each is a way into that account (set its password; hold a token that acts
+as it), and so into Maintenance. The users list drops those controls on super admin rows for
+an admin, per the rule that a button the route will not honour reads as broken.
+
+The **last active super admin cannot be demoted**, or Maintenance becomes reachable from a
+shell only; a deactivated super admin does not count, since they cannot sign in to use it.
+First-run setup and `create_admin.py` create super admins — a fresh instance whose only
+account could not reach Maintenance could not restore the backup it was set up for.
+
+Migration `b3c1d7e9f2a4` promotes **every existing admin**, so upgrading changes nobody's
+access: everyone who had Maintenance still does, and the super admin demotes whoever should
+only be an admin. Promoting nobody would have left upgraded instances without Maintenance.
+
+### Deleting users
+The asset/location rule: an account that has left a mark on a record is **deactivated, not
+deleted**. `user_delete_blockers()` counts work orders created or assigned (archived ones
+included — they keep their links), PMs and job plans created, and files uploaded; what is left
+to delete is typos, test accounts and people who never got started. The edit page shows a
+Delete panel when the list is empty, and otherwise says why and offers Deactivate.
+
+**`delete_user()` refuses on its own, not just the page**, because the database would not: on
+deleting a user the ORM's default is to blank `created_by`/`assigned_to` on every work order
+pointing at them and carry on, quietly rewriting history. API tokens go with the account
+(`ON DELETE CASCADE`; credentials, not history). A setting's `updated_by` is **cleared rather
+than counted**, so a test admin who once flipped a setting can still be removed. The sign-in
+log holds the username as text and is left alone.
+
+No last-admin check: you cannot delete yourself, and an admin cannot delete a super admin
+(`_refuse_if_outranked`), so whoever deletes is an active admin of at least the target's rank.
+
+**User ids are never reused** — the `users` table is `AUTOINCREMENT` (`sqlite_autoincrement`
+on the model; migration `c7a2e4f19b38`). Without it SQLite gives a new row `max(id) + 1`, so
+deleting the newest account and creating another reused its id, and since session and
+remember-me cookies carry only the id, a browser still signed in as the deleted account was
+signed in as the new one. `test_a_deleted_accounts_browser_is_not_signed_in_as_the_next_account`
+reproduces exactly that. The migration rebuilds the table from an explicit definition with ids
+copied unchanged, so sessions and every reference survive.
 
 ### User display names
 `User.display_name` is what people are called on screen; `username` remains the identity —
@@ -400,8 +501,9 @@ stale. It is deliberately **not unique** — two people called Alex is a real si
 this never addresses anybody. Clearing the field stores NULL, not `''`, which puts the
 username back.
 
-Lists of users are sorted in Python by `label`, since ordering by username looks arbitrary
-once the two differ. The **API keeps reporting `username`** in `assigned_to`: clients POST
+Lists of users are sorted by `label`, since ordering by username looks arbitrary once the
+two differ — in SQL as `lower(coalesce(nullif(display_name, ''), username))`, the NULLIF
+matching the property's `or`. The **API keeps reporting `username`** in `assigned_to`: clients POST
 that value back to assign work, and a non-unique display name cannot address a user.
 
 ### Password policy (`app/passwords.py`)
@@ -485,7 +587,7 @@ the server agree.
   code execution for anyone who can reach the port.
 - The `user_loader` re-checks `is_active` on every request, so deactivating an account ends sessions already signed in
 - Login `?next=` goes through `safe_redirect()`, which accepts same-origin relative paths only
-- Admin-only routes use `@admin_required` from `app/utils.py`; the last active admin can't be demoted or deactivated
+- Admin-only routes use `@admin_required` from `app/utils.py`, Maintenance uses `@super_admin_required` (see Roles); the last active admin can't be demoted or deactivated, nor the last active super admin demoted
 - Posted `status`/`priority`/`wo_type` values are validated against the model's vocabulary; all untrusted ints and dates go through `parse_int`/`parse_date`, which return `None` rather than raising
 
 ### Dates
@@ -559,6 +661,23 @@ since RGBA cannot be saved as JPEG. Two details that were found the hard way aga
   a 200 MP panorama thumbnails in 29 MB of RAM instead of ~600 MB.
 - `THUMBNAIL_MAX_PIXELS` raises Pillow's ~179 MP decompression-bomb guard, which was
   rejecting legitimate phone panorama/super-resolution shots outright. Raised, not removed.
+
+**Thumbnailing is the one place untrusted bytes meet native code**, so it is fenced twice:
+- `Image.open(formats=thumbnail_formats())` — only the decoders `IMAGE_EXTENSIONS` names.
+  Pillow picks a decoder from a file's **contents**, not its name, so without this a JPEG
+  2000 or XBM file uploaded as `photo.jpg` reached decoders nothing here offers; in October
+  2026 those carried a heap overflow write (GHSA-78g4-xqwv-q3g8) and a six-minute stall
+  (CVE-2026-112901). It is the *union* of previewable formats, not the one the name claims,
+  so a PNG saved as `.jpg` still works. Derived from Pillow's own extension map so the two
+  cannot drift — and **`MPO` cannot be named**: it is opened by the JPEG decoder, so
+  allowing JPEG is what keeps multi-picture phone photos working.
+- `<id>.failed` beside the thumbnail is written **before** decoding and removed only on
+  success. An exception would be easy to remember, but the dangerous files do not raise:
+  a stall past gunicorn's timeout or a memory blow-up gets the worker killed, and with one
+  worker, re-decoding that file on every page view keeps the whole instance down. The
+  marker is checked before the thumbnail, so one cut off mid-save is never served.
+  `scan_storage()` treats a live attachment's marker as wanted, `discard_thumbnail()` drops
+  both files, and **Clear thumbnail cache is the retry** — e.g. after a Pillow upgrade.
 
 Pillow is optional, and the degradation must stay graceful: `thumbnails_available` is
 computed once at startup and exposed as a Jinja global, so **without Pillow the templates
@@ -770,10 +889,28 @@ LAN box, where that renders blank. **When adding an endpoint, add an entry to `E
 `test_api_docs.py` fails if a route is undocumented *or* documented but missing, which is
 what stops the reference drifting from the code.
 
-### Settings (`app/settings.py`, `app/models/setting.py`, `/admin/settings`)
-Admin-only **in-app preferences**, deliberately separate from Maintenance: Maintenance is
-about keeping the instance running (backups, storage, database, scheduler), Settings is about
-how the application behaves for the people using it.
+### Preferences and Settings (`app/settings.py`, `app/models/setting.py`)
+In-app configuration on **two pages, split by who may change it**, both separate from
+Maintenance (which is about keeping the instance running — backups, storage, database,
+scheduler):
+
+- **Preferences** (`/admin/preferences`, admins) — how work orders and PMs behave: default
+  overdue grace, archived deletion, auto-archiving, PM stalling and cancellation, and
+  reminders (the switch, default plan, send hour, who hears about unassigned work; the plans
+  themselves on `/admin/reminder-plans`).
+- **Settings** (`/admin/settings`, **super admins only**) — server performance and security:
+  the attachment size limit, the update check, the SMTP server email goes through, and the
+  instance address emailed links are built on.
+
+**Where a new option goes:** anything bearing on what the server accepts, what it reaches
+out to, how hard it can be made to work, or who can get in belongs in **Settings**; how the
+application behaves for the people using it belongs in **Preferences**. When unsure, Settings —
+moving something down to admins later is easy, taking it away is not.
+
+Both pages share the one `settings` table, and **each handler saves only its own keys**. An
+unticked checkbox is simply absent from a form, so a handler that wrote every key would
+switch off whatever the other page owns; `test_saving_settings_leaves_preferences_alone` and
+its twin pin that.
 
 Preferences live in a key/value `settings` table, **not in `.env`**. The environment
 describes the deployment — where the database is, what port to listen on — and is needed
@@ -786,8 +923,8 @@ bootstrap from the environment and keep runtime preferences in their own storage
 Precedence is **env → stored → config default**. A variable that is actually set wins and
 the field renders disabled with "Set by the environment", because setting one is a deliberate
 act by whoever runs the server. `ENV_SETTING_OVERRIDES` in `config.py` records which were
-genuinely set (empty means unset). Adding a preference means one entry in `DEFAULTS` and no
-migration.
+genuinely set (empty means unset). Adding a preference means one entry in `DEFAULTS`, a
+field on the right page and a line in that page's handler — no migration.
 
 `upload_limit_bytes()` is the subtle one: a *chosen* value is whole MB, but with nothing
 chosen it returns `MAX_CONTENT_LENGTH` **in bytes** rather than converting to MB and back —
@@ -818,7 +955,7 @@ one of those would eventually be missed. Migration `84b7eef551cb` backfills it f
 freshly closed and wait the full window.
 
 The hourly job is registered whether or not the feature is on, because the setting can change
-while the app runs and switching it on should not need a restart. `/admin/settings/auto-archive/run`
+while the app runs and switching it on should not need a restart. `/admin/preferences/auto-archive/run`
 applies the rule immediately, so the effect can be seen rather than waited for.
 
 `allow_archived_deletion` (default on) gates both the Delete button and the route, since a
@@ -847,7 +984,8 @@ It runs on `release` events only; a `workflow_dispatch` rebuild has no release t
 That is why `publish` carries `if: always() && needs.verify.result != 'failure'` — a *skipped*
 dependency would otherwise skip the build too, and break the manual rebuild path.
 
-`app/updates.py` is the **only outbound network call in the application**, which shapes it
+`app/updates.py` is the **only outbound call the application makes on its own** — the other,
+email (`app/mail.py`), goes only to an SMTP server a super admin typed in. That shapes it
 entirely: it is a setting that can be switched off, the answer is cached six hours in the
 settings table (GitHub allows 60 unauthenticated requests an hour), the request has a
 three-second timeout, and every failure is swallowed — an offline instance renders "could not
@@ -858,8 +996,99 @@ user-supplied reaches it, so it adds no SSRF surface, and no request body is sen
 insignificant, and sorts `1.0.1-dev` *below* `1.0.1`. An unknown or unparseable latest reads
 as "current" rather than crying wolf.
 
+### Email (`app/mail.py`)
+Outgoing mail over SMTP, configured by a super admin in Settings > Email the way Uptime Kuma,
+Immich and LubeLogger do it: server, port, security (`starttls` / `ssl` / `none`), optional
+username and password, From address and name, and whether to verify the certificate. Sent
+with the standard library's `smtplib` — nothing to install. **Everything that sends goes
+through `send_mail()`**, so notifications share one connection path, one timeout and one set
+of error messages.
+
+- **`SEND_TIMEOUT` is short (10 s per network wait)** because the app runs one gunicorn worker:
+  a send hanging on an unreachable server would hold the whole instance. Same reasoning as the
+  regex budget. Notifications should send from the scheduler thread, not inside a request.
+- **Failures become sentences** (`explain()`), naming what to change — the raw
+  `[SSL: WRONG_VERSION_NUMBER]` never says that 587 wants STARTTLS. `_port_hint()` adds the
+  port/security mismatch, the commonest mistake. Note smtplib reports a server that never
+  sends its greeting as *"connection unexpectedly closed"*; the timeout is the exception's
+  `__context__`, which is what `explain()` checks.
+- **Login only when a username is set**: a relay that trusts its network needs none, and many
+  refuse AUTH when offered. Saving with no username also clears the stored password.
+- **The password is stored as entered** in the settings table, as Uptime Kuma and Immich do.
+  Encrypting it with a key kept beside the database protects nothing from whoever holds both,
+  and `rotate_secret_key()` runs on every restore, which would make it unreadable. It is never
+  rendered (the field is blank, "leave blank to keep"), never logged, and kept out of
+  `MailConfig.__repr__`. It *is* in every backup; the form says so.
+- `autocomplete="new-password"` on the password and `off` on the username stop browsers
+  filling the admin's own sign-in into the SMTP fields.
+- `formataddr()` quotes the From name and `EmailMessage` refuses a header containing a line
+  break, so neither field can inject headers; the form also refuses a multi-line From name.
+- **"Save & send test email"** is a second submit button on the Settings form: it saves, then
+  sends with what was saved, so a working test proves exactly what notifications will use, and
+  nothing typed is lost to a separate form. It defaults to the signed-in user's address.
+
+`tests/smtp_server.py` is a small real SMTP server — plain, STARTTLS, or TLS from the first
+byte, with AUTH — so the handshake failures are tested against a real conversation rather
+than a mock that agrees with the code. TLS tests make a self-signed certificate with the
+`openssl` CLI and skip without it.
+
+### Reminders (`app/reminders.py`, `app/models/reminder.py`, `app/channels.py`)
+Two questions answered in two places. **When** a work order reminds is its **reminder plan**;
+**who** is told is the assignee, or for unassigned work whoever Preferences names
+(`reminder_unassigned`: nobody / admins / everyone). A deactivated assignee counts as
+unassigned rather than reminding nobody.
+
+**Plans are presets**, not fields on every record: a heads-up N days before (`before_days`,
+0 = on the day, NULL = none) and an overdue rule (`never` / `once` / `repeat` every
+`repeat_days`, `max_overdue` in all, NULL = until closed). Admins keep a handful under
+Preferences; each form gets one dropdown and `ReminderPlan.summary`, a sentence saying what
+the chosen plan does, kept current by `initDescribedSelects()`. Inheritance follows the grace
+and priority pattern: a PM's `reminder_plan_id` is **copied** onto each work order it generates;
+NULL means "use the default", resolved at send time, so changing the default reaches everything
+that never chose. Deleting a plan sets its records back to NULL (`ON DELETE SET NULL`).
+**Off is a fixed built-in** (`is_off`): it cannot be edited (or it could gain reminders) or
+deleted (or everything set to Off would fall back to the default and start reminding). The
+default cannot be deleted either; exactly one plan is default (`_make_default()`).
+
+The rules `send_due_reminders()` keeps, all pinned in `test_reminders.py`:
+- Only **open and in-progress** work with a due date reminds. **On hold pauses** — the natural
+  snooze — and closed or archived work stops.
+- Overdue is `overdue_from` (grace included), so the email agrees with the red row.
+- **One reminder per job per run, the latest due** (`current_slot()`): a week offline yields
+  one reminder, not seven, and a heads-up that has given way to overdue is never sent late.
+- **Switching on counts everything earlier as notified**: the Preferences handler stamps
+  `reminders_enabled_on` on the off→on transition only, and nothing dated before it is sent.
+  Repeats that fall after it still come.
+- **Sent once**: every reminder to each person over each channel is a `ReminderDelivery`,
+  identified by (work order, kind, **due date**, sequence). Keying on the due date gives a
+  rescheduled job a fresh heads-up; keying per person gives a new assignee the current one.
+  A failure is retried on every run for **`RETRY_FOR` (a week) from its first attempt** — it
+  was three attempts, which with hourly runs gave up on a "remind once" job for good after a
+  three-hour outage. **Only the current reminder is retried**: when the server returns, each
+  job sends its latest, and what the outage superseded (a heads-up since gone overdue, a
+  repeat a later one replaced) stays unsent — that falls out of `current_slot()`, not a
+  special case. **One row per reminder, not per attempt** (`attempts`, `attempted_at`;
+  `created_at` is the first try and anchors the week), or a week of hourly retries is 168
+  rows each. `gave_up()` also settles the slot in `overview()`, so the page stops promising
+  a reminder the scheduler has stopped sending. Migration `b02e2157f30d`.
+- **One message per person per run**, listing all their reminders — nine overdue jobs make one
+  email. Sent from the scheduler from `reminder_send_hour` (local) on, never inside a request.
+- Emailed links need `instance_url` (Settings): the scheduler has no request to learn the
+  address from. Without it emails carry no links rather than wrong ones.
+- **"Send due reminders now"** (Preferences, `send_reminders_now`) passes `any_hour=True`:
+  it skips the send hour and nothing else, so a plan can be tried rather than waited for.
+  Its test pins the clock — run after the send hour, an unpinned one proves nothing.
+
+**Channels** (`app/channels.py`) are how a message reaches a person: `is_configured()`,
+`address_for(user)`, `send()`. Email is the only one; ntfy, Pushover, Discord or a Home
+Assistant webhook would be another class there, Uptime Kuma style, with no change to the code
+that decides what is due. Deliveries record their channel, so "once" holds per channel.
+
+Not built yet, deliberately: daily/weekly summaries, a per-person Notifications page (opting
+out, choosing a channel), assignment emails, and a delivery log page.
+
 ### Maintenance (`app/maintenance.py`, `/admin/maintenance`)
-Admin-only housekeeping, modelled on what self-hosted apps generally need (Home Assistant's
+**Super-admin-only** housekeeping, modelled on what self-hosted apps generally need (Home Assistant's
 backups and system health, Immich's orphaned-file repair, LubeLogger's single-archive export):
 
 - **Backups** — one `.tar.gz` of the database plus `uploads/`. The database is captured with

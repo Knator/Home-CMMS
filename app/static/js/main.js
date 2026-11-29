@@ -1193,3 +1193,26 @@ function initSupportDialog() {
 
 document.addEventListener('DOMContentLoaded', initSupportDialog);
 
+
+/* ── Described selects ─────────────────────────────────────────────────────
+   A <select data-describe="ID"> writes the chosen option's data-description
+   into the element with that id — the sentence under every reminder plan
+   picker saying what the plan will do. The server renders the sentence for
+   whatever was chosen when the page loaded, so without JavaScript the hint is
+   right until the choice changes, and nothing is lost. */
+function selectedDescription(select) {
+  const option = select.options[select.selectedIndex];
+  return (option && option.getAttribute('data-description')) || '';
+}
+
+function initDescribedSelects() {
+  document.querySelectorAll('select[data-describe]').forEach((select) => {
+    const target = document.getElementById(select.getAttribute('data-describe'));
+    if (!target) return;
+    select.addEventListener('change', () => {
+      target.textContent = selectedDescription(select);
+    });
+  });
+}
+
+document.addEventListener('DOMContentLoaded', initDescribedSelects);

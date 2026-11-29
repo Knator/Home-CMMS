@@ -55,12 +55,12 @@ file stops including the runtime file, or if the Dockerfile starts installing th
 container, never for `flask run`.
 
 **Nothing is locked**, so a floor is the only thing keeping a rebuild off a release with a
-known hole. Raise it when an advisory lands, with a comment naming it: `Pillow>=13.0`
-(JPEG 2000 heap overflow) and `gunicorn>=27.0` (request smuggling; ASGI parser only, not
-the sync worker used here). `test_floors_stay_above_known_vulnerable_releases` stops one
-being lowered. A raised floor does nothing for a deployment until the image is rebuilt —
-the v1.2.0 image was built 2026-10-03 and still carries Pillow 12.3.0 and the pre-eMudhra
-CA store.
+known hole. Raise it when an advisory lands: `Pillow>=13.0` (JPEG 2000 heap overflow) and
+`gunicorn>=27.0` (request smuggling; ASGI parser only, not the sync worker used here).
+`test_floors_stay_above_known_vulnerable_releases` stops one being lowered. A raised floor
+does nothing for a deployment until the image is rebuilt — v1.2.0 (built 2026-10-03)
+carried Pillow 12.3.0 and the pre-eMudhra CA store, and it took the v1.3.0 rebuild to clear
+them (Pillow 13.0.0, gunicorn 27.0.1, Python 3.13.18, CA certificates from 2026-11-24).
 
 ## Environment Setup
 
@@ -925,6 +925,14 @@ the field renders disabled with "Set by the environment", because setting one is
 act by whoever runs the server. `ENV_SETTING_OVERRIDES` in `config.py` records which were
 genuinely set (empty means unset). Adding a preference means one entry in `DEFAULTS`, a
 field on the right page and a line in that page's handler — no migration.
+
+**The compose files must pass such a variable as `${VAR:-}`, never with a fallback.** Compose
+substitutes a `:-` fallback when `.env` is unset *or* blank, so `${MAX_UPLOAD_MB:-100}`
+made the limit "set" on every Docker install and locked the Settings field whatever `.env`
+said — shipped that way through 1.3.0. The app's own default already covers blank.
+`test_compose_never_supplies_a_value_the_settings_page_owns` pins both compose files against
+every `DEFAULTS` entry that names a variable. Existing installs keep their own copy of the
+compose file, so DOCKER.md tells them to fix the line once.
 
 `upload_limit_bytes()` is the subtle one: a *chosen* value is whole MB, but with nothing
 chosen it returns `MAX_CONTENT_LENGTH` **in bytes** rather than converting to MB and back —

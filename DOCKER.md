@@ -66,6 +66,12 @@ Migrations run automatically on start. There is no auto-update; check
 deliberately. **Take a backup first** — migrations only run forward, and
 restoring a newer backup into an older image is not supported.
 
+**Compose files from 1.3.0 and earlier** pass `MAX_UPLOAD_MB` as
+`"${MAX_UPLOAD_MB:-100}"`. That fallback supplies 100 whenever `.env` leaves it
+blank, so the limit is always "set by the environment" and the Settings field
+stays locked. Your compose file is not part of the image, so pulling a new one
+does not change it — edit that line to `"${MAX_UPLOAD_MB:-}"` once.
+
 ---
 
 ## Environment variables
@@ -83,7 +89,7 @@ All optional; the defaults give a working LAN install. Put them in `.env`.
 | `TRUST_PROXY_HEADERS` | *off* | `1` **only** behind a reverse proxy you control. See below. |
 | `ADMIN_USERNAME` / `ADMIN_EMAIL` / `ADMIN_PASSWORD` | *unset* | Unattended first admin. Prefer the setup page, so the password never sits in a file. |
 | `SETUP_WINDOW_MINUTES` | `0` | Closes the setup page this many minutes after startup. Restart to reopen. |
-| `MAX_UPLOAD_MB` | `100` | Largest single **attachment**. Restoring a backup is exempt, however large. |
+| `MAX_UPLOAD_MB` | *unset* | Largest single **attachment**. Leave unset to manage it under *Settings* (100 MB until changed); setting it locks that field. Restoring a backup is exempt, however large. |
 | `GUNICORN_TIMEOUT` | `120` | Seconds before a request is killed; generous so a large upload on a slow link survives. |
 | `DATABASE_URL` | `sqlite:///instance/home_cmms.db` | Rarely worth changing. |
 | `UPLOAD_FOLDER` | `/app/uploads` | Where attachments live inside the container. |
@@ -363,6 +369,13 @@ Public. Needed once.
 
 **Times are wrong.** `TZ` is unset, so the container is on UTC. Confirm under
 *Admin → Maintenance → System*.
+
+**The attachment size limit is locked in Settings ("Set by the environment").**
+The container has `MAX_UPLOAD_MB`. Clear it in `.env`, and check the compose
+file says `"${MAX_UPLOAD_MB:-}"` — one from 1.3.0 or earlier says
+`"${MAX_UPLOAD_MB:-100}"`, which supplies 100 however `.env` is set. Then
+`docker compose up -d`: a plain `restart` keeps the old environment.
+`docker compose exec cmms printenv MAX_UPLOAD_MB` should print nothing.
 
 **Everyone signed out after an update.** The `instance` volume was not
 persistent, so a new signing key was generated. Check your volume mounts.

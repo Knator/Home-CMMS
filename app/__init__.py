@@ -294,12 +294,15 @@ def create_app(config_class=Config, config_overrides=None):
 
     @app.errorhandler(413)
     def file_too_large(error):
-        from app.settings import upload_limit_bytes
+        from app.settings import env_override, upload_limit_bytes
         limit_mb = upload_limit_bytes() // (1024 * 1024)
-        flash(f'That file is too large. The limit is {limit_mb} MB — raise '
-              'MAX_UPLOAD_MB to accept bigger ones. A backup archive can also be '
-              'restored by copying it into instance/backups instead of uploading.',
-              'error')
+        # Point at whatever actually governs it: sending someone to the variable
+        # when it is unset would have them lock the Settings field to change it.
+        where = ('MAX_UPLOAD_MB sets it for this instance' if env_override('max_upload_mb')
+                 else 'a super admin can raise it under Settings')
+        flash(f'That file is too large. The limit is {limit_mb} MB — {where}. A backup '
+              'archive can also be restored by copying it into instance/backups instead '
+              'of uploading.', 'error')
         return redirect(request.referrer or url_for('main.dashboard')), 302
 
     # Recorded so an optional bounded setup window can be measured from start.

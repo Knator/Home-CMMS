@@ -153,6 +153,26 @@ def test_the_env_example_documents_every_variable_compose_reads():
     assert not undocumented, f'not explained in .env.docker.example: {undocumented}'
 
 
+@pytest.mark.parametrize('compose_file', ['docker-compose.yml', 'docker-compose.ghcr.yml'])
+def test_compose_never_supplies_a_value_the_settings_page_owns(compose_file):
+    """A variable the Settings page can also set locks that field whenever it is
+    non-empty, and Compose applies a `:-` fallback to a blank .env as well as a
+    missing one. So `${MAX_UPLOAD_MB:-100}` locked the limit on every Docker
+    install, whatever .env said."""
+    import re
+    yaml = pytest.importorskip('yaml')
+    from app.settings import DEFAULTS
+
+    governed = {var for _kind, _default, var, _label in DEFAULTS.values() if var}
+    assert 'MAX_UPLOAD_MB' in governed           # or this would check nothing
+    environment = yaml.safe_load(read(compose_file))['services']['cmms']['environment']
+    for var in governed & set(environment):
+        assert re.fullmatch(rf'\$\{{{var}(:?-)?\}}', environment[var]), (
+            f'{compose_file} gives {var} a fallback ({environment[var]}), which locks '
+            f'its Settings field even when .env leaves it blank; use "${{{var}:-}}"'
+        )
+
+
 def test_the_documentation_covers_what_it_must():
     doc = read('DOCKER.md')
     for topic in ('Environment variables', 'What lives where', 'Backups', 'Restoring',

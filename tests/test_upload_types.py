@@ -138,3 +138,16 @@ def test_the_limit_is_still_enforced(signed_in, wo, app):
     response = upload(signed_in, wo.id, 'huge.mp4', content=b'x' * 50_000)
     assert b'too large' in response.data
     assert Attachment.query.count() == 0
+
+
+@pytest.mark.parametrize('overrides, advice', [
+    ({}, 'a super admin can raise it under Settings'),
+    ({'MAX_UPLOAD_MB': '1'}, 'MAX_UPLOAD_MB sets it for this instance'),
+])
+def test_too_large_says_where_the_limit_is_set(signed_in, wo, app, overrides, advice):
+    """Sending someone to the variable when it is unset would have them lock the
+    Settings field just to raise the limit."""
+    app.config['MAX_CONTENT_LENGTH'] = 2048
+    app.config['ENV_SETTING_OVERRIDES'] = overrides
+    response = upload(signed_in, wo.id, 'huge.mp4', content=b'x' * 1_500_000)
+    assert advice in response.get_data(as_text=True)

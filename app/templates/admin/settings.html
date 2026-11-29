@@ -69,7 +69,10 @@
             <strong>Set by the environment.</strong>
             <code>{{ settings.max_upload_mb.env_var }}</code> is set for this
             instance, so it governs and this field is read-only. Remove it from
-            your <code>.env</code> and restart to manage the limit here instead.
+            your <code>.env</code> and restart to manage the limit here instead —
+            with Docker, <code>docker compose up -d</code>, since a plain restart
+            keeps the old environment. If it stays locked, see Troubleshooting in
+            DOCKER.md.
           </div>
         {% else %}
           <div class="field-hint">

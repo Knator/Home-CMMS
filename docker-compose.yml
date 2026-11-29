@@ -45,9 +45,11 @@ services:
       # client can forge X-Forwarded-For and dodge the sign-in rate limit.
       TRUST_PROXY_HEADERS: "${TRUST_PROXY_HEADERS:-}"
 
-      # Largest single attachment in MB. Restoring a backup is exempt from
-      # this, however large the archive.
-      MAX_UPLOAD_MB: "${MAX_UPLOAD_MB:-100}"
+      # Largest single attachment in MB. Blank in .env leaves it to Settings,
+      # where it starts at 100 MB; setting it locks that field. No fallback
+      # value here on purpose: one would count as set and lock the field on
+      # every install. Restoring a backup is exempt, however large.
+      MAX_UPLOAD_MB: "${MAX_UPLOAD_MB:-}"
 
       # Optional first-admin bootstrap. Prefer creating the account with
       # `docker compose exec` so the password never sits in a file.

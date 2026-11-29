@@ -20,8 +20,6 @@ WORKDIR /app
 
 # Dependencies first so application edits do not invalidate this layer.
 COPY requirements.txt .
-# gunicorn 27.0 fixes request smuggling (CVE-2026-134820). Only its ASGI parser
-# was affected, not the sync worker used here, but the floor costs nothing.
 RUN pip install --no-cache-dir -r requirements.txt "gunicorn>=27.0"
 
 COPY . .
